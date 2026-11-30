@@ -185,7 +185,10 @@ class RecommendItem(BaseModel):
 class RecommendResult(BaseModel):
     """推荐结果集合，items 需按相关度降序。"""
 
-    items: List[RecommendItem] = Field(default_factory=list, description="按相关度降序的推荐列表")
+    # items 不放默认值：带默认值的字段不会被写进 JSON Schema 的 required，工具调用时
+    # 模型就没有必须填它的义务——实测部分模型（尤其经转发网关时）只写 summary、
+    # 返回空 items，表现为「调用成功但零推荐」。字段顺序也放在最前，引导先生成列表。
+    items: List[RecommendItem] = Field(description="按相关度降序的推荐列表，至少 1 条，不能为空")
     summary: str = Field(default="", description="整体推荐说明")
 
 

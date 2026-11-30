@@ -24,9 +24,8 @@ from app.schemas import RecommendResult
 logger = logging.getLogger(__name__)
 
 # 缓存版本号：调整召回/排序逻辑后手动 +1，可让旧结构缓存立即失效（避免上线后仍吐旧数据）。
-# v8：结构化输出统一为文本 JSON、重排改回字符串 ID 回传，修复长 ID 经网关被数字
-# 重编码后模型选择被整体丢弃、全线退化为启发式的问题。
-_CACHE_VERSION = "v8"
+# v9：重排不再做启发式降级（模型未返回条目时直接抛异常），旧缓存里的兜底结果随之作废。
+_CACHE_VERSION = "v9"
 
 # ── 召回规模参数 ──────────────────────────────────────────────────────────
 # 关键词数量直接决定并发请求数：首页商品每词 6 条、动态每词 4 条；商城商品每词 10 条。
@@ -536,24 +535,26 @@ async def rerank(state: RecommendState) -> Dict[str, Any]:
         f"至多 {top_n} 条，并为每条写一句不超过 30 字的推荐理由——理由必须落到用户画像里的"
         "具体信息（宠物名字、物种、最近买过什么），不要写成放到谁身上都适用的万能话术。"
         "硬性要求：只推与用户所养物种相关的内容，其他物种的专属内容一律不选（例如只养花枝鼠"
-        "的用户，不要出现猫爬架、猫砂、逗猫棒）；候选里确实没有合适内容时就少推几条，宁缺毋滥。"
-        "只能使用候选列表中出现过的 id（字符串原样逐字回抄，不要改写），不要编造。"
+        "的用户，不要出现猫爬架、猫砂、逗猫棒）。候选列表一定非空，items 至少要挑 1 条最相关"
+        "的内容，不允许返回空列表；只能使用候选列表中出现过的 id（字符串原样逐字回抄，"
+        "不要改写），不要编造。"
     )
     user_prompt = f"{scene_hint}{species_hint}\n\n用户画像：\n{profile_text}\n\n候选内容（已按相关度从高到低排列）：\n{cand_text}"
     try:
         result: RecommendResult = await astructured_invoke(RecommendResult, system_prompt, user_prompt)
         if not result.items:
-            logger.info("推荐重排：模型未挑选任何候选，降级为启发式排序")
-            return _heuristic_rank(state)
+            # 模型给了合法 JSON 却没挑任何条目：把它的说明（summary）写进日志便于定位
+            logger.warning("推荐重排未返回条目，模型说明：%s", (result.summary or "（无）")[:300])
+            raise RuntimeError("推荐重排：模型未返回任何推荐条目")
         items = _merge_items(result.items, candidates,
-                             set(state.get("own_groups") or []), state.get("own_words") or [],
-                             top_n)
+                             set(state.get("own_groups") or []), top_n)
         if not items:
-            return _heuristic_rank(state)
+            raise RuntimeError("推荐重排：模型返回的条目全部无效（id 未匹配或物种过滤）")
         return {"items": items, "summary": result.summary or ""}
     except Exception:
-        logger.warning("推荐重排失败，降级为启发式排序", exc_info=True)
-        return _heuristic_rank(state)
+        # 不做启发式降级：失败直接抛给路由层，避免把通用兜底文案当成 AI 推荐展示
+        logger.exception("推荐重排失败")
+        raise
 
 
 def _cache_key(user_id: int, scene: str) -> str:
@@ -651,11 +652,11 @@ def _identity(cand_type: str, raw_id: Any) -> Tuple[str, str]:
 
 
 def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[str],
-                 own_words: List[str], top_n: int) -> List[Dict[str, Any]]:
-    """把模型选择与候选池合并成最终列表。
+                 top_n: int) -> List[Dict[str, Any]]:
+    """把模型选择映射回候选池，产出最终列表。
 
-    两段式：先采纳模型的选择（校验 id 存在、不重复、物种合规），再用启发式顺序补足到
-    ``top_n``——模型经常只给出 3~5 条，补齐能保证推荐流不会显得空。
+    只采纳模型的选择（校验 id 存在、不重复、物种合规），不再用启发式补位：
+    模型没推的条目不应以通用文案凑数，数量不足时就少展示几条。
 
     Args:
         model_items: 模型输出的 ``RecommendItem`` 列表（``id`` 为候选 ID 字符串）。
@@ -663,7 +664,7 @@ def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[
         top_n: 对外条数上限（随场景变化，见 ``_top_n``）。
 
     Returns:
-        最多 ``top_n`` 条的对外结构列表。
+        最多 ``top_n`` 条的对外结构列表；全部无效时为空列表。
     """
     index = {_identity(c["type"], c["id"]): c for c in candidates if c.get("id") is not None}
     merged = []
@@ -681,16 +682,6 @@ def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[
     if dropped:
         logger.info("推荐重排：模型挑中 %d 条，丢弃 %d 条（id 未匹配/重复/物种过滤）",
                     len(model_items), dropped)
-    for cand in candidates:
-        if len(merged) >= top_n:
-            break
-        key = _identity(cand["type"], cand["id"])
-        if key in picked or _is_off_species(cand, own_groups):
-            continue
-        picked.add(key)
-        # 用启发式分数换算成 0.1~1.0 的对外 score（除以 6 是把 ±分数压到合理区间）。
-        merged.append(_to_item(cand, _item_reason(cand, own_groups, own_words),
-                               round(max(0.1, min(1.0, 0.5 + cand.get("_score", 0) / 6)), 2)))
     return merged[:top_n]
 
 
