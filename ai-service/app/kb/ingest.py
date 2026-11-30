@@ -1,10 +1,6 @@
-"""知识库入库编排。
+"""知识库入库编排：解析 → 切分 → 生成关键词 → 向量化 → 覆盖写入 → 索引失效，支持单文件、字节流（上传）与整目录批量三种入口。
 
-把「解析 → 切分 → 生成关键词 → 向量化 → 覆盖写入 → 索引失效」串成一条流程，
-支持单文件、字节流（上传）与整目录批量三种入口。
-
-幂等性：按 ``doc_id`` 覆盖写入；``force=False`` 时内容 sha256 未变的文档直接跳过，
-避免无谓的 Embedding 调用（成本与耗时的主要来源）。
+幂等性：按 `doc_id` 覆盖写入，`force=False` 时 sha256 未变的文档直接跳过，避免无谓的 Embedding 调用。
 """
 
 import asyncio
@@ -23,8 +19,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_BATCH = 10
 
-# 向量化重试次数与退避基数：Embedding 服务限流（429）很常见，
-# 退避后重试通常能成功；次数再多会显著拉长导入时间。
+# 向量化重试次数与退避基数：Embedding 服务限流（429）常见，退避重试通常能成功。
 _EMBED_RETRIES = 2
 _EMBED_RETRY_DELAY = 1.0
 
@@ -32,27 +27,14 @@ _EMBED_RETRY_DELAY = 1.0
 class IngestError(Exception):
     """入库流程错误（切分后无片段、Embedding 未配置或调用失败等）。
 
-    与 ``DocParseError`` 区分：后者是「文档本身有问题」，本类是「流程 / 依赖有问题」，
-    但对调用方而言都属于可展示给管理员的 400 级错误。
+    与 `DocParseError` 区分：后者是文档本身的问题，本类是流程 / 依赖问题，均为可展示的 400 级错误。
     """
 
 async def ingest_path(path: Path, origin: str = "repo", *, force: bool = False,
                       doc_id: Optional[str] = None, title: Optional[str] = None,
                       category: Optional[str] = None,
                       species: Optional[Sequence[str]] = None) -> dict:
-    """入库单个磁盘文件。
-
-    Args:
-        origin: 来源标记（``repo`` 仓库语料 / ``upload`` 后台上传）。
-        force: True 时忽略内容哈希强制重新向量化。
-
-    Returns:
-        ``{"docId", "source", "chunks", "skipped", "sha256"}``。
-
-    Raises:
-        DocParseError: 文档解析失败。
-        IngestError: 切分或向量化失败。
-    """
+    """入库单个磁盘文件，返回 `docId` / `source` / `chunks` / `skipped` / `sha256`"""
     path = Path(path)
     doc = _parse(lambda: parse_file(path, doc_id=doc_id, title=title, category=category,
                                     species=list(species or [])))
@@ -64,21 +46,7 @@ async def ingest_content(filename: str, data: bytes, origin: str = "upload", *,
                          doc_id: Optional[str] = None, title: Optional[str] = None,
                          category: Optional[str] = None,
                          species: Optional[Sequence[str]] = None) -> dict:
-    """入库上传的字节内容。
-
-    与 ``ingest_path`` 的差别：先把原文落盘留存（供预览重解析与原文下载），
-    且固定 ``force=True``——上传同名文件的本意就是「更新它」，不该被哈希跳过。
-
-    Args:
-        origin: 来源标记，默认 ``upload``。
-
-    Returns:
-        同 ``ingest_path``。
-
-    Raises:
-        DocParseError: 文档解析失败。
-        IngestError: 切分或向量化失败。
-    """
+    """入库上传的字节内容：先把原文落盘留存，且固定 `force=True`（上传同名文件即更新）"""
     doc = _parse(lambda: parse_bytes(filename, data, doc_id=doc_id, title=title,
                                      category=category, species=list(species or [])))
     file_path = _persist_original(doc.doc_id, filename, data)
@@ -86,15 +54,7 @@ async def ingest_content(filename: str, data: bytes, origin: str = "upload", *,
 
 
 def _persist_original(doc_id: str, filename: str, data: bytes) -> str:
-    """把上传原文保存到留存目录。
-
-    Args:
-        doc_id: 文档 ID（作为文件名主干，保证同名文档覆盖而非堆积）。
-        filename: 原始文件名（取后缀）。
-
-    Returns:
-        留存文件的绝对路径；保存失败时返回空串（预览会回退到片段拼接）。
-    """
+    """把上传原文保存到留存目录，返回绝对路径；保存失败返回空串（预览回退片段拼接）"""
     from app.config import settings
 
     try:
@@ -113,11 +73,7 @@ def _persist_original(doc_id: str, filename: str, data: bytes) -> str:
 
 
 def remove_original(doc: dict) -> None:
-    """删除上传文档的留存原文。
-
-    Args:
-        doc: 文档元信息（需含 ``filePath`` / ``origin``）。
-    """
+    """删除上传文档的留存原文，只处理 `origin=upload` 的记录"""
     from app.config import settings
 
     path = (doc.get("filePath") or "").strip()
@@ -138,19 +94,7 @@ def remove_original(doc: dict) -> None:
 
 async def ingest_directory(directory: Path, *, force: bool = False,
                            limit: Optional[int] = None) -> dict:
-    """批量入库目录下的全部受支持文档。
-
-    单个文件失败不中断整轮：失败项收集到 ``failures`` 由调用方汇报，
-    这样一次重建不会因为一篇坏文档而全盘失败。
-
-    Args:
-        directory: 语料目录（递归扫描）。
-        force: True 时全部重新向量化。
-        limit: 只处理前 N 个文件（调试用）。
-
-    Returns:
-        ``{scanned, ingested, skipped, chunks, failures, totalDocuments, totalChunks}``。
-    """
+    """批量入库目录下的全部受支持文档，单个文件失败只记入 `failures` 不中断整轮"""
     from app.kb import store
 
     # 排序保证多次运行的导入顺序一致，便于复现问题。
@@ -183,31 +127,14 @@ async def ingest_directory(directory: Path, *, force: bool = False,
 
 
 def _supported_suffixes():
-    """取受支持的扩展名集合。
-
-    延迟 import 是为了避免模块级循环依赖（``documents`` 与本模块相互引用）。
-
-    Returns:
-        扩展名元组。
-    """
+    """取受支持的扩展名集合，延迟 import 以免与 `documents` 循环依赖"""
     from app.kb.documents import SUPPORTED_SUFFIXES
 
     return SUPPORTED_SUFFIXES
 
 
 def _parse(reader) -> ParsedDocument:
-    """执行解析并统一异常类型。
-
-    Args:
-        reader: 无参可调用对象（延迟执行解析，便于集中捕获）。
-
-    Returns:
-        解析结果。
-
-    Raises:
-        DocParseError: 原样透传（已是可展示错误）。
-        IngestError: 其它异常包装成入库错误。
-    """
+    """执行解析并统一异常类型：`DocParseError` 原样透传，其它异常包装成 `IngestError`"""
     try:
         return reader()
     except DocParseError:
@@ -218,18 +145,7 @@ def _parse(reader) -> ParsedDocument:
 
 async def _ingest_document(doc: ParsedDocument, origin: str, force: bool,
                            file_path: str = "") -> dict:
-    """单篇文档的实际入库流程。
-
-    Args:
-        force: 是否忽略内容哈希。
-        file_path: 原文留存路径（可为空）。
-
-    Returns:
-        ``{"docId", "source", "chunks", "skipped", "sha256"}``。
-
-    Raises:
-        IngestError: 切分后无片段，或向量化失败 / 条数不一致。
-    """
+    """单篇文档的实际入库流程，返回 `docId` / `source` / `chunks` / `skipped` / `sha256`"""
     from app.kb import store
 
     if not force and await document_exists(doc.doc_id, doc.sha256):
@@ -271,15 +187,7 @@ async def _ingest_document(doc: ParsedDocument, origin: str, force: bool,
 
 
 async def embed_texts(texts: Sequence[str]) -> List[List[float]]:
-    """批量向量化。
-
-    Returns:
-        与 ``texts`` 等长的向量列表。
-
-    Raises:
-        IngestError: 未配置 Embedding、客户端初始化失败、重试后仍失败，
-            或返回条数与请求不一致（不一致意味着向量与片段错位，必须中止）。
-    """
+    """批量向量化，返回与 `texts` 等长的向量列表；未配置 Embedding、重试耗尽或条数不一致时抛 `IngestError`"""
     if not settings.embedding_enabled:
         raise IngestError(
             "未配置 Embedding（EMBEDDING_API_KEY / EMBEDDING_MODEL），无法导入知识库")
@@ -293,8 +201,7 @@ async def embed_texts(texts: Sequence[str]) -> List[List[float]]:
     for start in range(0, len(texts), batch):
         chunk_texts = list(texts[start:start + batch])
         vectors.extend(await _embed_batch(embeddings, chunk_texts))
-        # 每批之间让出事件循环：导入是长任务，不能把事件循环一直占住
-        # （服务同时在处理对话请求）。
+        # 每批之间让出事件循环：导入是长任务，不能一直占住事件循环（服务同时在处理对话请求）。
         await asyncio.sleep(0)
     if len(vectors) != len(texts):
         raise IngestError(
@@ -303,14 +210,7 @@ async def embed_texts(texts: Sequence[str]) -> List[List[float]]:
 
 
 async def _embed_batch(embeddings, texts: List[str]) -> List[List[float]]:
-    """单批向量化（带线性退避重试）。
-
-    Returns:
-        向量列表。
-
-    Raises:
-        IngestError: 重试耗尽仍失败。
-    """
+    """单批向量化，带线性退避重试，重试耗尽抛 `IngestError`"""
     last_error: Optional[Exception] = None
     for attempt in range(_EMBED_RETRIES + 1):
         try:

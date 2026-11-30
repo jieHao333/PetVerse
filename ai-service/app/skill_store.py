@@ -1,10 +1,7 @@
 """Skill 技能包存储（标准 Agent Skills 范式）。
 
-以磁盘上的标准技能包管理 Skill——每个技能是 ``skills/<name>/SKILL.md``，
-由 YAML frontmatter（``name`` / ``description``，可选 ``enabled``）+ Markdown 正文组成，
-可附 ``scripts/`` ``references/`` ``assets/`` 资源目录。``name`` 为 hyphen-case，
-既是唯一标识也是目录名。本模块只做包的读写与格式校验；「元数据常驻 + 按需加载正文」
-的渐进式披露由运行时（``app.agent.extensions`` + ``load_skill`` 工具）负责。
+每个技能是 `skills/<name>/SKILL.md`（YAML frontmatter + Markdown 正文，可附 scripts / references / assets），
+`name` 为 hyphen-case 且兼作唯一标识与目录名；本模块只做包读写与格式校验，渐进式披露由运行时负责。
 """
 
 import logging
@@ -29,7 +26,7 @@ _RESOURCE_DIRS = ("scripts", "references", "assets")
 
 
 class SkillError(ValueError):
-    """技能包格式 / 操作错误（消息可直接展示给管理员）。"""
+    """技能包格式 / 操作错误（消息可直接展示给管理员）"""
 
 
 def _root() -> Path:
@@ -44,7 +41,7 @@ def _validate_name(name: str) -> str:
 
 
 def _skill_dir(name: str) -> Path:
-    """技能目录路径（name 已经正则约束，不含路径分隔符，杜绝穿越）。"""
+    """技能目录路径（name 已经正则约束，不含路径分隔符，杜绝穿越）"""
     name = _validate_name(name)
     root = _root().resolve()
     target = (root / name).resolve()
@@ -54,14 +51,7 @@ def _skill_dir(name: str) -> Path:
 
 
 def validate_skill(data: dict) -> None:
-    """校验技能包字段约束。
-
-    Args:
-        data: {name, description, content, enabled}。
-
-    Raises:
-        SkillError: 任一约束不满足（消息可直接展示）。
-    """
+    """校验技能包字段约束，任一不满足抛 `SkillError`（消息可直接展示）"""
     _validate_name(data.get("name", ""))
     desc = (data.get("description") or "").strip()
     if not desc:
@@ -80,14 +70,7 @@ def validate_skill(data: dict) -> None:
 
 
 def _parse_skill_md(text: str) -> tuple[dict, str]:
-    """拆解 SKILL.md 为 (frontmatter 字典, 正文)。
-
-    Returns:
-        (meta, body)。
-
-    Raises:
-        SkillError: 缺少 frontmatter 或 YAML 非法。
-    """
+    """拆解 SKILL.md 为 (frontmatter 字典, 正文)，缺少 frontmatter 或 YAML 非法时抛 `SkillError`"""
     lines = text.splitlines()
     if not lines or lines[0].strip() != "---":
         raise SkillError("SKILL.md 缺少 YAML frontmatter（首行须为 ---）")
@@ -106,14 +89,14 @@ def _parse_skill_md(text: str) -> tuple[dict, str]:
 
 
 def _render_skill_md(meta: dict, body: str) -> str:
-    """渲染 SKILL.md（frontmatter + 正文）。description 强制单行（width 放宽避免折行）。"""
+    """渲染 SKILL.md（frontmatter + 正文），description 强制单行（width 放宽避免折行）"""
     fm = yaml.safe_dump(meta, allow_unicode=True, sort_keys=False,
                         default_flow_style=False, width=4096).strip()
     return f"---\n{fm}\n---\n\n{body.strip()}\n"
 
 
 def _resources_of(skill_dir: Path) -> List[str]:
-    """列出技能包内存在的标准资源子目录。"""
+    """列出技能包内存在的标准资源子目录"""
     return [d for d in _RESOURCE_DIRS if (skill_dir / d).is_dir()]
 
 
@@ -141,11 +124,7 @@ def _to_dict(skill_dir: Path, include_content: bool) -> Optional[dict]:
 
 
 def list_skills() -> List[dict]:
-    """全部技能包（含正文，管理页用；按名称排序）。
-
-    Returns:
-        技能列表；根目录不存在时为空列表。
-    """
+    """全部技能包（含正文，管理页用，按名称排序）；根目录不存在时返回空列表"""
     root = _root()
     if not root.is_dir():
         return []
@@ -159,33 +138,12 @@ def list_skills() -> List[dict]:
 
 
 def get_skill(name: str) -> Optional[dict]:
-    """按名称取单个技能包（含正文与资源清单）。
-
-    Args:
-        name: 技能名（hyphen-case）。
-
-    Returns:
-        技能字典；不存在时返回 None。
-
-    Raises:
-        SkillError: 名称非法。
-    """
+    """按名称取单个技能包（含正文与资源清单），不存在时返回 None，名称非法抛 `SkillError`"""
     return _to_dict(_skill_dir(name), include_content=True)
 
 
 def create_skill(data: dict) -> dict:
-    """新建技能包（写 ``<name>/SKILL.md``）。
-
-    Args:
-        data: {name, description, content, enabled}。
-
-    Returns:
-        创建后的技能字典。
-
-    Raises:
-        SkillError: 格式非法或名称已存在。
-        OSError: 写盘失败。
-    """
+    """新建技能包（写 `<name>/SKILL.md`），格式非法或名称已存在时抛 `SkillError`"""
     validate_skill(data)
     name = _validate_name(data["name"])
     skill_dir = _skill_dir(name)
@@ -200,19 +158,7 @@ def create_skill(data: dict) -> dict:
 
 
 def update_skill(name: str, data: dict) -> Optional[dict]:
-    """整体更新技能包（含启停）；改名时迁移目录。
-
-    Args:
-        name: 原技能名（路径标识）。
-        data: {name(新名), description, content, enabled}。
-
-    Returns:
-        更新后的技能字典；原技能不存在时返回 None。
-
-    Raises:
-        SkillError: 格式非法或新名已被占用。
-        OSError: 写盘失败。
-    """
+    """整体更新技能包（含启停），改名时迁移目录；原技能不存在时返回 None"""
     validate_skill(data)
     old_dir = _skill_dir(name)
     if not (old_dir / "SKILL.md").is_file():
@@ -231,15 +177,7 @@ def update_skill(name: str, data: dict) -> Optional[dict]:
 
 
 def delete_skill(name: str) -> bool:
-    """删除技能包（整目录，含资源）。
-
-    Returns:
-        True 表示删掉了；False 表示不存在。
-
-    Raises:
-        SkillError: 名称非法。
-        OSError: 删除失败。
-    """
+    """删除技能包整目录（含资源），返回是否删掉了"""
     skill_dir = _skill_dir(name)
     if not skill_dir.is_dir():
         return False
@@ -249,21 +187,13 @@ def delete_skill(name: str) -> bool:
 
 
 def list_enabled_metadata() -> List[dict]:
-    """启用中技能的元数据目录（name + description，不含正文；运行时渐进式披露用）。
-
-    Returns:
-        ``[{name, description}]``；无启用技能时为空列表。
-    """
+    """启用中技能的元数据目录（name + description，不含正文），供运行时渐进式披露"""
     return [{"name": s["name"], "description": s["description"]}
             for s in list_skills() if s["enabled"]]
 
 
 def load_body(name: str) -> Optional[str]:
-    """按需加载技能正文（load_skill 工具用）。
-
-    Returns:
-        正文 Markdown；技能不存在 / 未启用 / 非法时返回 None。
-    """
+    """按需加载技能正文；技能不存在、未启用或名称非法时返回 None"""
     try:
         item = _to_dict(_skill_dir(name), include_content=True)
     except SkillError:

@@ -1,14 +1,6 @@
-"""对话路由层：``/ai/chat/**`` 的 SSE 流式对话与会话管理。
+"""`/ai/chat/**` 的 SSE 流式对话与会话管理。
 
-本层只做「协议 + 并发 + 落库」，业务决策（要不要检索、查哪些数据、怎么答）交给 ``app.agent``。
-
-SSE 事件（前端按序消费）：
-    meta     → 首帧，回传 sessionId
-    refs     → 命中知识时，在答案首字前推送引用来源
-    delta    → 增量文本，可出现多次
-    approval → 敏感操作待审批，本轮挂起且无 done；前端弹卡片后调 ``POST /ai/chat/approve``
-    done     → 正常结束
-    error    → 异常结束，msg 可直接展示
+本层只做「协议 + 并发 + 落库」，业务决策交给 `app.agent`；SSE 事件按序枚举 meta / refs / delta / approval / done / error。
 """
 
 import asyncio
@@ -42,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ai")
 
-# 全局并发闸：LLM 调用是长耗时外部依赖，不设上限时一次流量高峰会把连接池与内存打满。
+# 全局并发闸：LLM 调用是长耗时外部依赖，不设上限时一次流量高峰会打满连接池与内存。
 _semaphore = asyncio.Semaphore(20)
 # 等全局闸的最长时间：宁可快速告诉用户「稍后再试」，也不要让请求挂在队列里等到超时。
 _SEMAPHORE_TIMEOUT = 3.0
@@ -56,8 +48,7 @@ _SLOT_RELEASE_TIMEOUT = 2.0
 # 流式生成的最大尝试次数：仅首帧前失败才重试，避免已输出内容后重复。
 _STREAM_ATTEMPTS = 2
 _ERROR_MSG = "AI 服务暂时开小差了，请稍后再试"
-# 面向终端用户的固定提示：上传链路的具体原因（存储未配置、鉴权失败等）只写日志，
-# 不透给用户——这类信息属于部署细节，只有管理员需要知道。
+# 面向终端用户的固定提示：上传失败的具体原因只写日志，不透给用户（属部署细节）。
 _UPLOAD_ERROR_MSG = "图片上传暂时不可用，请稍后再试，或先发送文字描述"
 _USER_BUSY_MSG = "您有正在生成的咨询回复，请等它结束后再发送"
 _APPROVAL_EXPIRED_MSG = "没有待审批的操作，可能已处理或已过期"
@@ -76,12 +67,12 @@ _bg_memory_tasks: set = set()
 
 
 def _sse(data: dict) -> str:
-    """编码一帧 SSE；``ensure_ascii=False`` 让中文不转义（体积约 1/3，且便于抓包排查）。"""
+    """编码一帧 SSE，`ensure_ascii=False` 让中文不转义（体积约 1/3，便于抓包排查）"""
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 def _ref_items(knowledge: list) -> list:
-    """转成前端引用面板的结构：snake_case → camelCase，并裁掉展示用不到的字段。"""
+    """转成前端引用面板的结构：snake_case → camelCase，并裁掉展示用不到的字段"""
     items = []
     for item in knowledge or []:
         items.append({
@@ -103,7 +94,7 @@ def _ref_items(knowledge: list) -> list:
 
 def _spawn_memory_extraction(user_id: int, pet_id: int, pet_name: str,
                              user_msg: str, reply: str) -> None:
-    """发射后不管地触发长期记忆抽取；任务需留强引用，否则可能被 GC 提前回收。"""
+    """发射后不管地触发长期记忆抽取；任务需留强引用，否则可能被 GC 提前回收"""
     task = asyncio.create_task(
         longterm.extract_and_apply(user_id, pet_id, pet_name, user_msg, reply))
     _bg_memory_tasks.add(task)
@@ -112,7 +103,7 @@ def _spawn_memory_extraction(user_id: int, pet_id: int, pet_name: str,
 
 
 def _parse_user_id(x_user_id: Optional[str]) -> Optional[int]:
-    """解析网关注入的 ``X-User-Id``：缺失 / 非法 / 非正数返回 None，调用方统一回「未登录」。"""
+    """解析网关注入的 `X-User-Id`：缺失 / 非法 / 非正数返回 None，调用方统一回「未登录」"""
     if not x_user_id:
         return None
     try:
@@ -123,10 +114,9 @@ def _parse_user_id(x_user_id: Optional[str]) -> Optional[int]:
 
 
 def _attachment_enriched_text(text: str, attachments: list, vision_ready: bool) -> str:
-    """把用户文字与附件说明拼成给模型看的输入；无附件时原样返回。
+    """把用户文字与附件说明拼成给模型看的输入，无附件时原样返回。
 
-    能看图时不再复述「用户发送了 N 张图片」——图本身就在内容块里，重复只会占上下文；
-    看不了图时才需要这段概况 + 「你看不到」的引导。
+    能看图时不再复述图片数量（图本身已在内容块里），看不了图才补「看不到」的引导。
     """
     parts = [text] if text else []
     if attachments and not vision_ready:
@@ -140,20 +130,9 @@ def _attachment_enriched_text(text: str, attachments: list, vision_ready: bool) 
 
 
 def _human_message(text: str, attachments: list, vision_ready: bool, msg_id: str) -> HumanMessage:
-    """构造本轮用户消息。
+    """构造本轮用户消息：能看图时用「文本 + image_url」内容块，否则退化成纯文本说明并明确告知看不到图。
 
-    图片能真正送进模型时用「文本 + image_url 内容块」的多模态形态——只靠一句
-    「用户发了一张图片」模型是看不到图的；模型不支持看图时退化成纯文本说明，
-    明确告诉它「你看不到」，避免它按文件名编造图片内容。
-
-    Args:
-        text: 用户输入的文字（可能为空）。
-        attachments: 本轮附件（当前只会有图片）。
-        vision_ready: 本轮是否具备看图能力。
-        msg_id: 消息 ID（LangGraph 的 add_messages 依据它去重，由调用方生成）。
-
-    Returns:
-        ``HumanMessage``：纯文本或内容块列表。
+    `msg_id` 供 LangGraph 的 `add_messages` 去重，由调用方生成。
     """
     enriched = _attachment_enriched_text(text, attachments, vision_ready)
     images = [a for a in attachments
@@ -163,17 +142,13 @@ def _human_message(text: str, attachments: list, vision_ready: bool, msg_id: str
 
     blocks: list = [{"type": "text", "text": enriched or "请结合图片回答。"}]
     for att in images:
-        # OpenAI 与 Anthropic 都接受这种 image_url 形态（ChatAnthropic 内部会转成
-        # Anthropic 的 image source），因此不需要按协议分叉。
+        # ChatAnthropic 内部会把 image_url 转成 image source，两种协议无需分叉。
         blocks.append({"type": "image_url", "image_url": {"url": att["url"]}})
     return HumanMessage(content=blocks, id=msg_id)
 
 
 async def _resolve_session(user_id: int, req: ChatRequest) -> tuple[Optional[int], Optional[JSONResponse]]:
-    """确定本轮会话：已有则校验归属，没有则新建。
-
-    返回 ``(session_id, error_response)``，失败时第二项是可直接下发的报文。
-    """
+    """确定本轮会话：已有则校验归属，没有则新建；返回 `(session_id, error_response)`"""
     pet: PetInfo = req.pet if req.pet is not None else PetInfo()
     pet_id = pet.id if pet.id is not None else 0
     try:
@@ -191,11 +166,7 @@ async def _resolve_session(user_id: int, req: ChatRequest) -> tuple[Optional[int
 
 
 async def _pump(stream, queue: asyncio.Queue) -> None:
-    """把异步流泵进队列并统一成 ``(kind, payload)``。
-
-    用队列是为了消费端能 ``wait_for`` 加超时：直接在 ``async for`` 上等既插不进心跳，
-    超时后也回不到同一路流。
-    """
+    """把异步流泵进队列并统一成 `(kind, payload)`，便于消费端加超时与插心跳"""
     try:
         async for event in stream:
             # 字符串统一视为增量文本；元组（如 refs）原样透传。
@@ -208,8 +179,7 @@ async def _pump(stream, queue: asyncio.Queue) -> None:
 async def _graph_stream(graph_input, config: dict):
     """执行 AgentLoop（或恢复挂起的图），产出 refs / delta / approval 事件。
 
-    AgentLoop 每次模型调用都会出 token（决策轮 / 改写轮 / 收口轮），只有
-    ``is_answer_chunk`` 认定的片段才是正文；审批挂起时产出 approval 后立即结束，不再有 token。
+    决策轮 / 改写轮 / 收口轮都会出 token，只有 `is_answer_chunk` 认定的片段才是正文；审批挂起时产出 approval 后立即结束。
     """
     graph = get_chat_agent()
     # 同时订阅两种流：updates 用于拿节点产出（引用 / 审批），messages 用于拿 token 增量。
@@ -231,14 +201,13 @@ async def _graph_stream(graph_input, config: dict):
 
 
 def _history_messages(history: list) -> List[AnyMessage]:
-    """把数据库历史转成 LangChain 消息，用于「无 checkpoint 时」回填上下文（空内容跳过）。"""
+    """把数据库历史转成 LangChain 消息，用于「无 checkpoint 时」回填上下文（空内容跳过）"""
     messages: List[AnyMessage] = []
     for idx, item in enumerate(history):
         content = item.get("content")
         if not content:
             continue
-        # 显式给每条消息一个稳定 id：LangGraph 的 add_messages 依据 id 去重，
-        # 没有 id 时同内容消息可能被误判为重复而丢弃。
+        # 显式给稳定 id：`add_messages` 依据 id 去重，缺 id 时同内容消息可能被误判重复而丢弃。
         msg_id = f"bf-{idx}-{item.get('ts', 0)}"
         if item.get("role") == "user":
             messages.append(HumanMessage(content=content, id=msg_id))
@@ -252,18 +221,13 @@ async def _persist_interrupted(graph, config: dict, user_id: int, pet_id: int,
                                human_msg: HumanMessage, partial: str,
                                attachments: Optional[list] = None,
                                refs: Optional[list] = None) -> None:
-    """收尾保存「被中止的一轮」。
-
-    两处都要写：checkpoint 让半截轮次进入后续上下文（否则「暂停即失忆」），
-    PostgreSQL 让前端历史能回放出半截回复。
-    """
+    """收尾保存被中止的一轮：checkpoint 让半截轮次进入后续上下文，PostgreSQL 让前端历史可回放"""
     messages: List[AnyMessage] = [human_msg]
     if partial:
         messages.append(AIMessage(content=partial, additional_kwargs={"interrupted": True}))
     if checkpoint.available():
         try:
-            # as_node="finalize"：声明这批消息是收口节点的产出（新图中该节点存在），
-            # 图状态里的 messages 才会被正确归位（否则会被当作未知来源的更新）。
+            # as_node="finalize"：声明消息来自收口节点，否则会被当作未知来源的更新。
             await graph.aupdate_state(config, {"messages": messages}, as_node=NODE_FINALIZE)
         except Exception:
             logger.warning("中断记忆补写 checkpoint 失败(忽略): user_id=%s session_id=%s",
@@ -273,10 +237,7 @@ async def _persist_interrupted(graph, config: dict, user_id: int, pet_id: int,
 
 
 async def _append_mock_turn(graph, config: dict, input_messages: List[AnyMessage], reply: str) -> None:
-    """把 mock 模式的一轮问答补写进图状态。
-
-    mock 不跑 AgentLoop，不补写的话 checkpoint 里只有旧消息，多轮对话会像自问自答。
-    """
+    """把 mock 模式的一轮问答补写进图状态，否则 checkpoint 只有旧消息，多轮对话会像自问自答"""
     if not checkpoint.available():
         return
     messages: List[AnyMessage] = list(input_messages)
@@ -293,7 +254,7 @@ async def _append_mock_turn(graph, config: dict, input_messages: List[AnyMessage
 
 
 def _last_human_text(snapshot) -> str:
-    """取会话快照里最近一条用户消息；审批恢复时这一轮还没落库，靠它补写历史。"""
+    """取会话快照里最近一条用户消息；审批恢复时这一轮还没落库，靠它补写历史"""
     values = getattr(snapshot, "values", None) or {}
     for msg in reversed(values.get("messages") or []):
         if isinstance(msg, HumanMessage):
@@ -302,10 +263,7 @@ def _last_human_text(snapshot) -> str:
 
 
 async def _pending_snapshot(graph, config: dict, approval_id: str):
-    """校验会话里是否存在待审批的中断，返回 ``(snapshot, error_msg)``。
-
-    ``approval_id`` 为空表示「当前挂起的那个」，非空则比对，防止旧审批重放。
-    """
+    """校验会话里是否存在待审批的中断，返回 `(snapshot, error_msg)`；`approval_id` 非空时比对，防止旧审批重放"""
     try:
         snapshot = await graph.aget_state(config)
     except Exception:
@@ -323,7 +281,6 @@ async def _pending_snapshot(graph, config: dict, approval_id: str):
                 pending = item
     if pending is None:
         return None, _APPROVAL_EXPIRED_MSG
-    # 校验审批单：防止前端拿着上一次的审批去批准这一次的操作（重放）。
     if approval_id and str(approval_id) != str(getattr(pending, "id", "")):
         return None, _APPROVAL_STALE_MSG
     return snapshot, None
@@ -334,7 +291,7 @@ async def _approval_generator(config: dict, user_id: int, session_id: int, pet_i
                               reason: str):
     """审批恢复的 SSE 生成器：从挂起点继续跑图并输出剩余内容。
 
-    ``config`` 的 thread_id 必须与挂起时一致；客户端断开时向上抛 CancelledError。
+    `config` 的 thread_id 必须与挂起时一致；客户端断开时向上抛 `CancelledError`。
     """
     resume_value = {"approved": bool(approved), "reason": (reason or "")[:200], "by": user_id}
 
@@ -427,24 +384,23 @@ async def _approval_generator(config: dict, user_id: int, session_id: int, pet_i
 
 
 async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet_id: int):
-    """SSE 流式对话核心：抢全局闸 → 抢用户闸 → 组装输入 → 跑图 / mock 流 → 落库 → 归还名额。
+    """SSE 流式对话核心：抢闸、组装输入、跑图或 mock 流、落库，最后归还名额。
 
-    所有退出路径（正常 / 异常 / 客户端断开）都必须走到 ``finally``，否则并发闸会被逐步耗尽。
+    所有退出路径（正常 / 异常 / 客户端断开）都必须走到 `finally`，否则并发闸会被逐步耗尽。
     """
     pet: PetInfo = req.pet if req.pet is not None else PetInfo()
 
     try:
         await asyncio.wait_for(_semaphore.acquire(), timeout=_SEMAPHORE_TIMEOUT)
     except asyncio.TimeoutError:
-        # 没拿到信号量就直接返回，不进入下方那个带 finally 的 try 块——
-        # 否则会 release 一个从未 acquire 的名额，把并发上限越放越宽。
+        # 没拿到信号量必须直接返回，不能进入带 finally 的 try，否则会 release 未持有的名额。
         yield _sse({"type": "error", "msg": _ERROR_MSG})
         return
 
     collected = []
     last_refs = []
     appended = False
-    # 本轮是否因人工审批而挂起；挂起时要把 approval 帧发出去并跳过落库。
+    # 本轮是否因人工审批而挂起：挂起时发 approval 帧并跳过落库。
     paused = False
     approval_event: Optional[dict] = None
     producer: Optional[asyncio.Task] = None
@@ -452,8 +408,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
     graph = None
     config: Optional[dict] = None
     human_msg: Optional[HumanMessage] = None
-    # 提前初始化：中断收尾（except 分支）会引用这两个变量，避免「异常发生在赋值之前」
-    # 时抛出 NameError 把真正的错误盖掉。
+    # 提前初始化：except 收尾会引用这两个变量，否则赋值前异常时 NameError 会盖掉真正的错误。
     attachments: list = []
     persist_msg = ""
     try:
@@ -467,8 +422,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
         config = checkpoint.thread_config(user_id, session_id)
         text = (req.message or "").strip()
         attachments = [a.model_dump() for a in (req.attachments or [])]
-        # 看图能力取决于「当前生效模型」（管理页可随时切换），先解析再决定消息形态：
-        # 能看图就走多模态内容块，不能看图则退化成文字说明。
+        # 看图能力随当前生效模型变化（管理页可切换），需先解析再决定消息形态。
         vision_ready = await model_registry.vision_ready()
         human_msg = _human_message(text, attachments, vision_ready, uuid4().hex)
         # 落库文本与模型输入分开：历史里展示「图片×2」比展示整段附件说明更清爽。
@@ -482,14 +436,12 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
                 snapshot = await graph.aget_state(config)
                 has_memory = bool(snapshot and snapshot.values.get("messages"))
             except Exception:
-                # 读不到状态时保守假设「有记忆」：宁可少回填一次历史，
-                # 也不要重复回填导致上下文里出现两份相同历史。
+                # 读不到状态时保守假设有记忆：重复回填会让上下文出现两份相同历史。
                 logger.warning("读取对话 checkpoint 失败(本轮不回填历史): user_id=%s session_id=%s",
                                user_id, session_id, exc_info=True)
                 has_memory = True
             if not has_memory:
-                # 仅首次（checkpoint 为空，如历史会话迁库后）才从业务表回填，
-                # 否则会与 checkpoint 里已有的消息重复。
+                # 仅 checkpoint 为空时（如历史会话迁库后）才从业务表回填，否则会与已有消息重复。
                 history = await persistence.read_history(
                     user_id, session_id, limit=settings.HISTORY_MAX_MESSAGES)
                 input_messages = _history_messages(history) + input_messages
@@ -505,8 +457,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
         )
 
         if settings.is_mock:
-            # mock 模式没有模型可供决策，直接按关键词判定的结果做一次检索，
-            # 保证前端在无 Key 环境下也能看到引用面板。
+            # mock 无模型可决策，直接按关键词检索，让无 Key 环境也能看到引用面板。
             mock_refs = await preview_knowledge(state)
             if mock_refs:
                 last_refs = _ref_items(mock_refs)
@@ -531,7 +482,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
                 if kind == "end":
                     break
                 if kind == "error":
-                    # 只在「还没输出过任何内容」时重试：已经吐字后重试会让用户看到重复答案。
+                    # 仅首帧前失败才重试：已吐字后重试会让用户看到重复答案。
                     if not collected and attempt < _STREAM_ATTEMPTS - 1:
                         logger.warning("LLM 流首帧前失败，自动重试（第 %s 次）: %r",
                                        attempt + 1, payload)
@@ -541,7 +492,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
                     yield _sse({"type": "error", "msg": _ERROR_MSG})
                     return
                 if kind == "approval":
-                    # 敏感操作触发了人工审批：本轮挂起，等前端调用 /chat/approve 再继续。
+                    # 敏感操作触发人工审批：本轮挂起，等前端调 /chat/approve 再继续。
                     paused = True
                     approval_event = payload
                     break
@@ -555,8 +506,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
                 break
 
         if paused:
-            # 挂起不等于结束：不写 done、不落库（这一轮还没产生最终答复），
-            # 现场已由 checkpoint 保存，前端审批后调 /chat/approve 从断点继续。
+            # 挂起不等于结束：不写 done、不落库，现场已由 checkpoint 保存，审批后从断点继续。
             yield _sse({"type": "approval", **(approval_event or {})})
             return
 
@@ -578,8 +528,7 @@ async def _stream_generator(req: ChatRequest, user_id: int, session_id: int, pet
         try:
             if not appended and graph is not None and human_msg is not None:
                 partial = "".join(collected)
-                # shield：此时当前任务正在被取消，不 shield 的话 await 会立刻再次被中断，
-                # 收尾写入就白做了。
+                # shield：当前任务正在被取消，不 shield 时 await 会立刻再次中断，收尾写入白做。
                 await asyncio.shield(_persist_interrupted(
                     graph, config, user_id, pet_id, session_id, persist_msg,
                     human_msg, partial, attachments=attachments, refs=last_refs))
@@ -609,10 +558,7 @@ async def chat_stream(
     req: ChatRequest,
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """流式对话（SSE）。
-
-    参数校验必须在返回 ``StreamingResponse`` 之前完成：一旦开始流式响应就改不了状态码。
-    """
+    """流式对话（SSE）：参数校验必须在返回 `StreamingResponse` 之前完成，开始流式后就改不了状态码"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -624,8 +570,7 @@ async def chat_stream(
     if len(req.attachments) > settings.CHAT_MAX_ATTACHMENTS:
         return JSONResponse(status_code=200, content=fail(
             400, f"单条消息最多携带 {settings.CHAT_MAX_ATTACHMENTS} 个附件"))
-    # 对话只支持图片：历史数据里可能残留音频 / 视频附件，这里显式拒绝而不是静默忽略，
-    # 让调用方知道该能力已下线。
+    # 对话只支持图片：历史残留的音频 / 视频附件显式拒绝，让调用方知道该能力已下线。
     if any(a.type != media.KIND_IMAGE for a in req.attachments):
         return JSONResponse(status_code=200, content=fail(400, "当前仅支持发送图片附件"))
 
@@ -651,7 +596,7 @@ async def approve_chat(
     req: ApprovalRequest,
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """人工审批并从挂起点继续本轮对话（SSE）；前端收到 ``approval`` 帧后调用。"""
+    """人工审批并从挂起点继续本轮对话（SSE）；前端收到 `approval` 帧后调用"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -699,7 +644,7 @@ async def upload_chat_attachment(
     file: UploadFile = File(..., description="图片文件"),
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """上传对话图片附件，返回可随消息回传的附件描述。"""
+    """上传对话图片附件，返回可随消息回传的附件描述"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -722,7 +667,7 @@ async def get_history(
     sessionId: Optional[int] = Query(default=None),
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """查询会话历史（时间正序，助手消息带引用来源）。"""
+    """查询会话历史（时间正序，助手消息带引用来源）"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -745,7 +690,7 @@ async def get_history(
 async def list_sessions(
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """列出用户全部会话（跨宠物，最近活跃在前）。"""
+    """列出用户全部会话（跨宠物，最近活跃在前）"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -762,7 +707,7 @@ async def list_sessions(
 async def list_memories(
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """列出长期记忆（用户级 + 宠物级，最近更新在前）。"""
+    """列出长期记忆（用户级 + 宠物级，最近更新在前）"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -782,7 +727,7 @@ async def delete_memory(
     petId: Optional[int] = Query(default=None),
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """删除一条长期记忆；``scope=pet`` 时 petId 必填。"""
+    """删除一条长期记忆；`scope=pet` 时 `petId` 必填"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -810,7 +755,7 @@ async def delete_session(
     session_id: int = Path(...),
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """删除会话：并行清理消息与对话记忆。"""
+    """删除会话：并行清理消息与对话记忆"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
@@ -823,8 +768,7 @@ async def delete_session(
         return JSONResponse(status_code=200, content=fail(404, "会话不存在或已删除"))
 
     try:
-        # 两处并行删除：只删其一会留下「看得见但已经空掉」的会话，
-        # 或者留下无法通过接口访问、却仍占用存储的记忆。
+        # 两处并行删除：只删其一会留下空会话，或留下无法访问却仍占存储的记忆。
         await asyncio.gather(
             checkpoint.adelete_thread(user_id, session_id),
             persistence.delete_session(user_id, session_id),

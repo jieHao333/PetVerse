@@ -1,19 +1,15 @@
 """System Prompt 组装。
 
-把「人设与规则」「宠物档案」「长期记忆」「参考知识」「用户真实数据」「就医护栏」
-拼成一条完整的 System Prompt。所有可变内容都做成「有则插入、无则整段省略」，
-避免出现空标题干扰模型。
-
-注意：这里的文案直接决定回答风格与引用格式（``[1] [2]`` 标注规则），
-改动前请确认与前端「引用来源」面板的解析逻辑一致。
+把「人设与规则」「宠物档案」「长期记忆」「参考知识」「用户真实数据」「就医护栏」拼成完整 System Prompt，
+所有可变内容「有则插入、无则整段省略」，避免空标题干扰模型。
+这里文案直接决定回答风格与引用格式（`[1] [2]` 标注规则），改动须与前端「引用来源」解析逻辑一致。
 """
 
 from typing import List
 
 from app.schemas import PetInfo
 
-# 模板占位符必须与 build_system_prompt 的 format 参数一一对应；
-# 模板里出现的花括号都会触发格式化，新增示例文本时注意转义。
+# 模板占位符必须与 build_system_prompt 的 format 参数一一对应；模板里的花括号都会触发格式化，新增示例文本时注意转义。
 _SYSTEM_PROMPT_TEMPLATE = """你是一名专业、友善的养宠顾问，为用户提供宠物健康、习性、喂养、行为等方面的咨询解答。
 {profile_block}{memory_block}{knowledge_block}{tool_block}要求：
 1. 以专业顾问的身份回答，语气自然平实，不扮演宠物、不使用撒娇或拟声等语气化表达。
@@ -60,16 +56,9 @@ _HEALTH_LABELS = {
 
 
 def render_profile_lines(pet: PetInfo) -> List[str]:
-    """把宠物档案渲染成「- 标签：值」的行列表。
+    """把宠物档案渲染成「- 标签：值」的行列表，字段为空时对应行直接省略。
 
-    抽成公共函数是因为两条 Prompt 组装链路（固定编排图 / 自主 Agent）都要用同一份
-    字段口径——档案字段的中文标签只维护一处，避免两边漂移。
-
-    Args:
-        pet: 宠物档案；字段为空时对应行直接省略。
-
-    Returns:
-        形如 ``["- 名字：豆豆", "- 物种：猫"]`` 的列表；全空时返回空列表。
+    固定编排图与自主 Agent 两条 Prompt 组装链路共用同一字段口径，中文标签只维护一处，避免两边漂移。
     """
     profile_lines: List[str] = []
     name = (pet.name or "").strip()
@@ -99,22 +88,10 @@ def render_profile_lines(pet: PetInfo) -> List[str]:
 def build_system_prompt(pet: PetInfo, memory_context: str = "",
                         knowledge_context: str = "", tool_context: str = "",
                         medical: bool = False) -> str:
-    """组装本轮对话的 System Prompt。
-
-    Args:
-        pet: 当前咨询的宠物档案；字段全空时整段「宠物档案」都会省略。
-        memory_context: 长期记忆文本（每行一条，已带 ``- [归属]`` 前缀）。
-        knowledge_context: 知识库检索结果（已格式化，每条以 ``[n]`` 开头）。
-        tool_context: 工具查询到的真实业务数据（宠物 / 订单 / 购物车 / 评论等）。
-        medical: 是否命中医疗 / 急症意图；True 时追加就医护栏。
-
-    Returns:
-        完整的 System Prompt 字符串。
-    """
+    """组装本轮对话的 System Prompt，四段上下文有内容才插入，`medical` 为 True 时追加就医护栏。"""
     profile_lines = render_profile_lines(pet)
 
-    # 四段上下文都是「有内容才插入」：空标题会让模型以为该段信息缺失并主动追问，
-    # 反而制造出「请问您的宠物叫什么」这类无意义反问。
+    # 空标题会让模型误以为该段信息缺失并主动追问，反而制造无意义反问。
     profile_block = (
         _PROFILE_TEMPLATE.format(profile_lines="\n".join(profile_lines))
         if profile_lines else ""

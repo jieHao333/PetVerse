@@ -1,10 +1,6 @@
-"""知识库持久化（PostgreSQL + pgvector）。
+"""知识库持久化（PostgreSQL + pgvector）：维护 `kb_document` / `kb_chunk` / `kb_meta` 三张表，提供写入、查询与向量召回。
 
-维护 ``kb_document``（文档元信息）/ ``kb_chunk``（片段 + 向量）/ ``kb_meta``（版本戳）
-三张表，提供写入、查询、向量召回三类操作。
-
-一致性设计：写入以 ``doc_id`` 为单位整体覆盖（单事务内「删旧片段 → 写文档行 → 写片段」），
-并自增 ``kb_meta.version``；进程内的 BM25 索引据此惰性重建，避免多实例 / 多进程缓存不一致。
+一致性设计：写入以 `doc_id` 为单位整体覆盖并自增 `kb_meta.version`，进程内 BM25 索引据此惰性重建。
 """
 
 import asyncio
@@ -18,8 +14,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# TODO(待确认)：片段复合键分隔符，目前在模块内（及全仓库）未被引用，
-# 复合键的具体拼接格式与使用方缺少代码依据，待人工确认后再补充说明或清理。
+# TODO(待确认)：片段复合键分隔符，模块内与全仓库均未引用，复合键的拼接格式与使用方待人工确认。
 CHUNK_KEY_SEP = "#"
 
 _pool = None
@@ -30,11 +25,7 @@ _META_VERSION = "version"
 
 
 def _ddl() -> List[str]:
-    """构造建表语句（幂等，可重复执行）。
-
-    Returns:
-        DDL 语句列表；每项都用 ``IF NOT EXISTS``，既用于首次部署也用于老库升级。
-    """
+    """构造建表语句列表，每项都用 `IF NOT EXISTS`，既用于首次部署也用于老库升级"""
     return [
         """CREATE TABLE IF NOT EXISTS kb_document (
              doc_id      TEXT PRIMARY KEY,
@@ -54,8 +45,7 @@ def _ddl() -> List[str]:
            )""",
         # file_path 是后加的列：老库需要 ALTER 补齐，否则原文预览/下载会一直为空。
         "ALTER TABLE kb_document ADD COLUMN IF NOT EXISTS file_path TEXT",
-        # species 用 TEXT[] 存储，检索时按数组重叠判断是否适用（见 search._apply_species）。
-        # 向量维度取自 EMBEDDING_DIM，改维度必须重建此表（见 _ensure_schema 的校验）。
+        # species 用 TEXT[] 存储并按数组重叠判断适用性；向量维度取自 EMBEDDING_DIM，改维度必须重建此表。
         f"""CREATE TABLE IF NOT EXISTS kb_chunk (
              id          BIGSERIAL PRIMARY KEY,
              doc_id      TEXT NOT NULL REFERENCES kb_document(doc_id) ON DELETE CASCADE,
@@ -79,14 +69,7 @@ def _ddl() -> List[str]:
 
 
 def _init_pool():
-    """同步创建连接池。
-
-    Returns:
-        已打开（非阻塞）的连接池。
-
-    Raises:
-        Exception: 参数非法或 psycopg_pool 初始化失败时抛出。
-    """
+    """同步创建连接池（非阻塞打开）"""
     from psycopg_pool import ConnectionPool
 
     pool = ConnectionPool(conninfo=settings.pg_dsn, min_size=settings.PG_POOL_MIN,
@@ -96,14 +79,7 @@ def _init_pool():
 
 
 def _get_pool():
-    """获取连接池（惰性创建，供同步调用链使用）。
-
-    Returns:
-        连接池实例。
-
-    Raises:
-        Exception: 首次创建失败时抛出。
-    """
+    """惰性获取连接池，首次调用时创建"""
     global _pool
     if _pool is None:
         _pool = _init_pool()
@@ -111,10 +87,7 @@ def _get_pool():
 
 
 async def init() -> None:
-    """初始化连接池并确保表结构就绪。
-
-    失败时清空 ``_pool``，使后续调用走「知识库不可用」的降级路径，而不是反复重试。
-    """
+    """初始化连接池并确保表结构就绪，失败时清空 `_pool` 让后续走「知识库不可用」降级"""
     global _pool
     try:
         _pool = await asyncio.to_thread(_init_pool)
@@ -126,8 +99,7 @@ async def init() -> None:
 
 
 async def close() -> None:
-    """关闭连接池。
-    """
+    """关闭连接池，异常忽略"""
     global _pool
     pool, _pool = _pool, None
     if pool is not None:
@@ -138,17 +110,7 @@ async def close() -> None:
 
 
 def _exec(sql: str, params: Sequence = (), fetch: str = None):
-    """同步执行一条 SQL。
-
-    Args:
-        fetch: ``"all"`` 返回全部行，``"one"`` 返回首行，None 不取结果。
-
-    Returns:
-        查询结果；不取结果时返回 None。
-
-    Raises:
-        Exception: 透传 psycopg 异常。
-    """
+    """同步执行一条 SQL，`fetch` 为 `all` / `one` 时返回结果，否则返回 None"""
     with _get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params)
@@ -160,16 +122,7 @@ def _exec(sql: str, params: Sequence = (), fetch: str = None):
 
 
 async def _run(sql: str, params: Sequence = (), fetch: str = None):
-    """异步执行一条 SQL（线程池代理同步实现）。
-
-    注意这里没有包 try/except：调用方需要区分「查询失败」与「查询为空」的语义差异。
-
-    Returns:
-        查询结果。
-
-    Raises:
-        Exception: 透传 psycopg 异常。
-    """
+    """异步执行一条 SQL（线程池代理同步实现），不吞异常以便区分查询失败与查询为空"""
     if _pool is None:
         # 惰性初始化：脚本或测试可能未调用 init() 就直接查询。
         _get_pool()
@@ -177,12 +130,7 @@ async def _run(sql: str, params: Sequence = (), fetch: str = None):
 
 
 async def _ensure_schema() -> None:
-    """确保表结构就绪，并校验向量维度与配置一致。
-
-    Raises:
-        RuntimeError: 已存在表的向量维度与 ``EMBEDDING_DIM`` 不一致时抛出——这是一个
-            「必须人工介入」的配置错误，继续跑只会让所有写入失败，不如启动时就喊停。
-    """
+    """确保表结构就绪，并校验已存在表的向量维度与 `EMBEDDING_DIM` 一致，不一致时抛 `RuntimeError`"""
     global _dim_checked
     ddl = _ddl()
 
@@ -207,31 +155,12 @@ async def _ensure_schema() -> None:
 
 
 async def ensure_ready() -> None:
-    """对外暴露的「确保表就绪」入口（入库流程调用）。
-
-    Raises:
-        RuntimeError: 见 ``_ensure_schema``。
-    """
+    """对外暴露的「确保表就绪」入口，供入库流程调用"""
     await _ensure_schema()
 
 
 async def upsert_document(doc_meta: dict, chunks: List[dict], vectors: List[List[float]]) -> int:
-    """写入 / 覆盖一篇文档及其全部片段。
-
-    Args:
-        doc_meta: 文档元信息（doc_id / name / source / kind / category / species / tags /
-            sha256 / origin / file_path / char_count）。
-        chunks: 片段列表（doc_id / chunk_index / section / category / species / content / tokens）。
-        vectors: 与 ``chunks`` 一一对应的向量。
-
-    Returns:
-        写入的片段数。
-
-    Raises:
-        ValueError: ``chunks`` 与 ``vectors`` 数量不一致（说明上游 Embedding 出了问题，
-            继续写会写出错位的向量，必须中止）。
-        Exception: 透传数据库异常（事务已回滚）。
-    """
+    """写入或覆盖一篇文档及其全部片段，返回写入的片段数；片段数与向量数不一致时抛 `ValueError`"""
     await _ensure_schema()
     if len(chunks) != len(vectors):
         raise ValueError(f"片段数与向量数不一致：{len(chunks)} vs {len(vectors)}")
@@ -253,8 +182,7 @@ async def upsert_document(doc_meta: dict, chunks: List[dict], vectors: List[List
         with _get_pool().connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    # 先删旧片段再插入：文档更新后片段数可能变少，仅 upsert 会残留旧片段
-                    # （它们仍会被检索到，造成「答案引用了已删除内容」）。
+                    # 先删旧片段再插入：更新后片段数可能变少，仅 upsert 会残留旧片段被检索到。
                     cur.execute("DELETE FROM kb_chunk WHERE doc_id=%s", (doc_meta["doc_id"],))
                     cur.execute(insert_doc, (
                         doc_meta["doc_id"], doc_meta["name"], doc_meta["source"],
@@ -264,8 +192,7 @@ async def upsert_document(doc_meta: dict, chunks: List[dict], vectors: List[List
                         doc_meta.get("file_path"),
                         len(chunks), doc_meta.get("char_count", 0)))
                     for chunk, vec in zip(chunks, vectors):
-                        # 向量以文本字面量传入并显式 ::vector 转换：psycopg 无 pgvector 适配器时
-                        # 也能写入，省掉额外依赖。
+                        # 向量以文本字面量 + 显式 ::vector 转换写入，避免依赖 pgvector 适配器。
                         cur.execute(insert_chunk, (
                             chunk["doc_id"], chunk["chunk_index"], chunk.get("section", ""),
                             chunk.get("category", ""), chunk.get("species", []),
@@ -278,14 +205,7 @@ async def upsert_document(doc_meta: dict, chunks: List[dict], vectors: List[List
 
 
 async def delete_document(doc_id: str) -> bool:
-    """删除一篇文档（片段经外键级联删除）。
-
-    Returns:
-        True 表示确实删掉了一行；False 表示文档不存在。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """删除一篇文档（片段经外键级联删除），返回是否确实删除"""
     await _ensure_schema()
 
     def _delete():
@@ -303,14 +223,7 @@ async def delete_document(doc_id: str) -> bool:
 
 
 async def clear_all() -> int:
-    """清空全部文档（片段级联删除）。
-
-    Returns:
-        被删除的文档数。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """清空全部文档（片段级联删除），返回被删除的文档数"""
     await _ensure_schema()
 
     def _clear():
@@ -326,18 +239,7 @@ async def clear_all() -> int:
 
 async def list_documents(page: int = 1, size: int = 20,
                          keyword: str = "") -> tuple[List[dict], int]:
-    """分页查询文档列表。
-
-    Args:
-        page: 页码，从 1 开始（越界值会被夹到合法范围）。
-        keyword: 模糊过滤词，匹配文档名 / 来源 / 分类 / doc_id。
-
-    Returns:
-        ``(items, total)``。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """分页查询文档列表，`keyword` 模糊匹配文档名 / 来源 / 分类 / doc_id，返回 `(items, total)`"""
     await _ensure_schema()
     # 服务端夹取范围：前端传 0 / 负数 / 超大值都不应导致 SQL 报错或全表拉取。
     page = max(1, int(page or 1))
@@ -371,14 +273,7 @@ async def list_documents(page: int = 1, size: int = 20,
 
 
 async def document_chunks(doc_id: str) -> List[dict]:
-    """列出某文档的全部片段（按 chunk_index 升序）。
-
-    Returns:
-        片段列表（chunkIndex / section / content / chars / tokenCount）。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """列出某文档的全部片段（按 `chunk_index` 升序），返回 chunkIndex / section / content / chars / tokenCount"""
     await _ensure_schema()
     rows = await _run(
         "SELECT chunk_index, section, content, tokens FROM kb_chunk "
@@ -389,14 +284,7 @@ async def document_chunks(doc_id: str) -> List[dict]:
 
 
 async def get_document(doc_id: str) -> Optional[dict]:
-    """查询单篇文档的元信息（不含片段）。
-
-    Returns:
-        文档字典；不存在时返回 None。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """查询单篇文档的元信息（不含片段），不存在时返回 None"""
     rows = await _run("SELECT doc_id, name, source, kind, sha256, file_path, origin "
                       "FROM kb_document WHERE doc_id=%s", (doc_id,), "all")
     if not rows:
@@ -407,27 +295,13 @@ async def get_document(doc_id: str) -> Optional[dict]:
 
 
 async def document_exists(doc_id: str, sha256: str) -> bool:
-    """判断文档是否已存在且内容未变（增量导入的跳过依据）。
-
-    Returns:
-        True 表示库中同 doc_id 的 sha256 与本次一致，可以跳过重新向量化。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """判断文档是否已存在且内容未变（增量导入的跳过依据）"""
     rows = await _run("SELECT sha256 FROM kb_document WHERE doc_id=%s", (doc_id,), "all")
     return bool(rows) and rows[0][0] == sha256
 
 
 async def stats() -> dict:
-    """统计知识库规模。
-
-    Returns:
-        ``{"documents": 文档数, "chunks": 片段数, "chars": 正文字符数}``。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """统计知识库规模，返回文档数 / 片段数 / 正文字符数"""
     await _ensure_schema()
     row = await _run("SELECT (SELECT count(*) FROM kb_document), "
                      "(SELECT count(*) FROM kb_chunk), "
@@ -436,56 +310,27 @@ async def stats() -> dict:
 
 
 async def version() -> int:
-    """读取知识库版本戳。
-
-    Returns:
-        版本号（每次写入 / 删除都会 +1）；无记录时返回 0。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """读取知识库版本戳，每次写入或删除都会 +1，无记录时返回 0"""
     await _ensure_schema()
     row = await _run(f"SELECT value FROM kb_meta WHERE key='{_META_VERSION}'", (), "one")
     return int(row[0]) if row else 0
 
 
 async def all_contents() -> List[str]:
-    """取出全部片段正文（评测脚本校验期望子串时使用）。
-
-    Returns:
-        正文列表。全量加载，仅适用于知识库规模有限的分析场景。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """取出全部片段正文（评测脚本校验期望子串时使用），全量加载仅适用于规模有限的场景"""
     await _ensure_schema()
     rows = await _run("SELECT content FROM kb_chunk", (), "all") or []
     return [r[0] for r in rows]
 
 
 async def lexicon_rows() -> List[tuple]:
-    """取出 BM25 索引所需的 ``(chunk_id, tokens)`` 数据。
-
-    Returns:
-        ``(id, tokens)`` 列表，按 id 升序（保证索引构建结果稳定可复现）。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """取出 BM25 索引所需的 `(id, tokens)`，按 id 升序保证索引构建结果稳定可复现"""
     await _ensure_schema()
     return await _run("SELECT id, tokens FROM kb_chunk ORDER BY id", (), "all") or []
 
 
 async def dense_search(vector: Sequence[float], k: int) -> List[dict]:
-    """向量召回：按余弦距离取最近的 k 个片段。
-
-    Returns:
-        片段列表，含 ``sim``（余弦相似度，越大越相近）。距离运算符 ``<=>`` 返回的是
-        余弦**距离**（1 - 相似度），因此这里做一次换算。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """向量召回：按余弦距离取最近的 k 个片段，`sim` 为余弦相似度（`<=>` 返回距离需换算）"""
     await _ensure_schema()
     sql = ("SELECT id, doc_id, chunk_index, section, category, species, content, "
            "       1 - (embedding <=> %s::vector) AS sim "
@@ -500,16 +345,7 @@ async def dense_search(vector: Sequence[float], k: int) -> List[dict]:
 
 
 async def chunks_by_ids(chunk_ids: Sequence[int]) -> List[dict]:
-    """按片段 ID 批量回填完整信息（含所属文档的标题 / 来源）。
-
-    混合检索先用两条通道拿到候选 ID，再统一回填——避免每条通道各自 JOIN 一次文档表。
-
-    Returns:
-        片段列表；``chunk_ids`` 为空时直接返回空列表（不发起查询）。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """按片段 ID 批量回填完整信息（含所属文档的标题 / 来源），避免各通道分别 JOIN 文档表"""
     if not chunk_ids:
         return []
     await _ensure_schema()
@@ -526,25 +362,10 @@ async def chunks_by_ids(chunk_ids: Sequence[int]) -> List[dict]:
 
 
 def _vec_text(vector: Sequence[float]) -> str:
-    """把向量转成 pgvector 文本字面量。
-
-    Returns:
-        ``[0.1234567,0.7654321,...]`` 形式的字符串，每个分量固定保留 7 位小数。
-        pgvector 接受这种文本字面量，配合 SQL 里的 ``::vector`` 转型即可写入。
-
-    Raises:
-        ValueError: 元素无法转成 float 时抛出。
-    """
+    """把向量转成 pgvector 文本字面量，每个分量固定保留 7 位小数"""
     return "[" + ",".join(f"{float(v):.7f}" for v in vector) + "]"
 
 
 def json_default(obj):
-    """JSON 序列化的默认编码器（保留中文）。
-
-    Returns:
-        JSON 字符串。
-
-    Raises:
-        TypeError: 对象不可序列化时抛出（与 ``json.dumps`` 行为一致）。
-    """
+    """JSON 序列化的默认编码器，保留中文"""
     return json.dumps(obj, ensure_ascii=False)

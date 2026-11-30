@@ -1,16 +1,7 @@
-"""RAG 召回率评测脚本（消融对比）。
+"""RAG 召回率评测脚本（消融对比）：用黄金查询集对比 baseline / corpus / hybrid 三种检索。
 
-用一份「黄金查询集」（问题 + 答案证据子串）批量跑不同检索方案，统计 hit@1 / hit@3 /
-hit@5 / MRR / 空召回率，用于回答「这套检索到底比改造前好多少、好在哪一环」。
-
-三种评测模式（对应改造的三个阶段，差异只在检索实现）：
-    - ``baseline``：改造前——旧集合（LangChain PGVector）+ 纯向量 top4 + 0.35 阈值
-    - ``corpus``：  只换语料与切分——新库（kb_chunk）+ 同样的纯向量 top4 + 0.35 阈值
-    - ``hybrid``：  最终方案——向量 + BM25 混合检索、物种过滤、双门槛
-
-判定口径：只要「期望证据子串」全部出现在某个命中片段的正文里，即视为该条命中；
-记录它出现的排名用于算 hit@k 与 MRR。这个口径衡量的是「证据是否进了候选」，
-而非「最终答案是否正确」——后者受生成质量影响，不适合用来评价检索。
+统计 hit@1 / hit@3 / hit@5 / MRR 与空召回率，回答「检索改造好在哪一环」；命中判定只看
+期望证据子串是否出现在命中片段正文，衡量证据是否进候选，不评价最终答案质量。
 """
 
 import argparse
@@ -29,13 +20,11 @@ from app.config import settings  # noqa: E402
 from app.kb import search, store  # noqa: E402
 from app.logging_setup import setup_logging  # noqa: E402
 
-# 改造前的检索参数，用于复现 baseline / corpus 两个对照组的原始口径。
+# 改造前参数，用于复现 baseline / corpus 两个对照组的原始口径
 _LEGACY_TOP_K = 4
 _LEGACY_THRESHOLD = 0.35
 
-# 黄金查询集：覆盖疫苗、皮肤病、泌尿、中毒、急症、营养、口腔、绝育、行为、出行、
-# 老年照护、寄生虫、日常护理等语料主题。每个 ``expect`` 里的子串都必须能在知识库中
-# 找到（用 --validate 校验），否则该条永远不可能命中，会虚低整体分数。
+# 黄金查询集：每个 `expect` 子串都必须能在知识库中找到（用 `--validate` 校验），否则该条永不命中
 GOLDEN: List[Dict] = [
     {"q": "两个月的小猫什么时候打疫苗", "expect": ["幼猫", "8～9 周"]},
     {"q": "幼犬最后一针疫苗必须在多少周龄之后打", "expect": ["16 周龄"]},
@@ -124,21 +113,13 @@ GOLDEN: List[Dict] = [
 
 
 async def _legacy_results(query: str) -> List[dict]:
-    """baseline 模式：查改造前的旧向量集合。
-
-    Returns:
-        命中片段列表（仅低于阈值的被过滤掉）。
-
-    Raises:
-        Exception: 旧集合不存在或依赖未安装时抛出，由调用方跳过该条。
-    """
+    """跑 baseline 模式，查询改造前的旧向量集合并过滤低于阈值的片段；异常由调用方按条跳过"""
     from langchain_postgres import PGVector
     from sqlalchemy import create_engine
 
     from app.llm import get_embeddings
 
-    # 每次查询都新建引擎：评测是一次性脚本，不必优化连接复用；
-    # 用 engine 而非连接串是为了适配 PGVector 的同步接口。
+    # 每次新建引擎：一次性脚本不必复用连接，PGVector 同步接口需要 engine 而非连接串
     engine = create_engine(settings.pg_conn_str, pool_pre_ping=True)
     pg = PGVector(embeddings=get_embeddings(), connection=engine,
                   collection_name="petverse_kb", embedding_length=settings.EMBEDDING_DIM,
@@ -155,16 +136,7 @@ async def _legacy_results(query: str) -> List[dict]:
 
 
 async def _corpus_vector_results(query: str) -> List[dict]:
-    """corpus 模式：新库 + 纯向量检索（不加关键词通道）。
-
-    作用是把「换语料」与「换算法」两个变量的影响拆开——这正是消融实验的核心。
-
-    Returns:
-        过阈值后的片段列表。
-
-    Raises:
-        Exception: 向量化或查询失败时抛出，由调用方跳过该条。
-    """
+    """跑 corpus 模式，新库 + 纯向量检索，把「换语料」与「换算法」两个变量的影响拆开"""
     from app.llm import get_embeddings
 
     vector = await asyncio.to_thread(get_embeddings().embed_query, query)
@@ -173,14 +145,7 @@ async def _corpus_vector_results(query: str) -> List[dict]:
 
 
 async def _hybrid_results(query: str) -> List[dict]:
-    """hybrid 模式：走线上真实的混合检索链路。
-
-    Returns:
-        检索结果列表。
-
-    Raises:
-        Exception: 检索链路异常时抛出，由调用方跳过该条。
-    """
+    """跑 hybrid 模式，走线上真实的混合检索链路"""
     return await search.retrieve(query)
 
 
@@ -192,19 +157,9 @@ _MODES = {
 
 
 def _judge(results: Sequence[dict], expect: Sequence[str], depth: int = 5) -> Tuple[bool, int]:
-    """判断某条查询是否命中，并返回命中排名。
-
-    Args:
-        results: 检索结果（按相关度降序）。
-        expect: 期望出现的证据子串（必须全部出现才算命中）。
-        depth: 只在前 depth 条里找。
-
-    Returns:
-        ``(是否命中, 排名)``；未命中时排名为 0。
-    """
+    """判断前 `depth` 条结果是否命中，返回 `(是否命中, 排名)`，未命中排名为 0"""
     for rank, item in enumerate(results[:depth], start=1):
-        # 去掉空格再比较：知识库文本里的数字/单位常带空格（"72 小时"），
-        # 而模型与用户写法不一定一致，去掉空格能减少无意义的漏判。
+        # 去空格再比：库内「72 小时」等写法与查询常不一致，可减少无意义漏判
         content = (item.get("content") or "").replace(" ", "")
         if all(e.replace(" ", "") in content for e in expect):
             return True, rank
@@ -212,14 +167,7 @@ def _judge(results: Sequence[dict], expect: Sequence[str], depth: int = 5) -> Tu
 
 
 async def run_mode(name: str, golden: List[Dict], verbose: bool) -> dict:
-    """跑完一个模式的全部查询并汇总指标。
-
-    Args:
-        name: 模式名（``_MODES`` 的键）。
-
-    Returns:
-        ``{label, hit1, hit3, hit5, rr_sum, empty, misses, total, recall, mrr}``。
-    """
+    """跑完一个模式的全部查询，汇总 hit@1/@3/@5、MRR 与空召回数"""
     label, runner = _MODES[name]
     stats = {"label": label, "hit1": 0, "hit3": 0, "hit5": 0, "rr_sum": 0.0,
              "empty": 0, "misses": []}
@@ -231,16 +179,16 @@ async def run_mode(name: str, golden: List[Dict], verbose: bool) -> dict:
             results = []
         hit, rank = _judge(results, case["expect"])
         if not results:
-            # 空召回单独计数：它与「召回了但不相关」是两类问题，排查方向完全不同。
+            # 空召回单独计数：它与「召回了但不相关」是两类问题，排查方向不同
             stats["empty"] += 1
         if hit:
-            # 一次判定即可同时得出 hit@1/@3/@5：命中排名落在哪个区间就累加哪个计数。
+            # 一次判定即可累加 hit@1/@3/@5：命中排名落在哪个区间就加哪个
             if rank <= 1:
                 stats["hit1"] += 1
             if rank <= 3:
                 stats["hit3"] += 1
             stats["hit5"] += 1
-            # MRR 用排名倒数累加，越靠前贡献越大。
+            # MRR 用排名倒数累加，越靠前贡献越大
             stats["rr_sum"] += 1.0 / rank
         else:
             stats["misses"].append({"q": case["q"], "expect": case["expect"],
@@ -255,14 +203,7 @@ async def run_mode(name: str, golden: List[Dict], verbose: bool) -> dict:
 
 
 async def validate_expectations(golden: List[Dict]) -> int:
-    """校验期望子串确实存在于知识库中。
-
-    这一步很容易被跳过、却很重要：写错一个字的期望子串会让该条永远 MISS，
-    从而把整体召回率算低，误导后续所有优化判断。
-
-    Returns:
-        0 表示全部通过，1 表示存在缺失（供 CI 判断）。
-    """
+    """校验期望子串确实存在于知识库中（写错一个字该条就会永远 MISS），返回 0 通过 / 1 缺失"""
     await store.init()
     try:
         joined = " ".join((r or "").replace(" ", "") for r in await store.all_contents())
@@ -283,11 +224,7 @@ async def validate_expectations(golden: List[Dict]) -> int:
 
 
 async def main_async(args: argparse.Namespace) -> int:
-    """评测主流程。
-
-    Returns:
-        进程退出码（0 正常完成）。
-    """
+    """执行评测主流程，返回进程退出码（0 正常完成）"""
     setup_logging()
     golden = GOLDEN
     if args.limit:
@@ -298,7 +235,7 @@ async def main_async(args: argparse.Namespace) -> int:
 
     modes = [args.mode] if args.mode else ["baseline", "corpus", "hybrid"]
     if not args.skip_legacy_check and "baseline" in modes:
-        # 旧集合不存在时提前提示，否则每条 baseline 查询都会抛异常、刷屏。
+        # 旧集合不存在时提前提示，否则每条 baseline 查询都会抛异常、刷屏
         await _check_legacy_collection_exists()
 
     await store.init()
@@ -327,7 +264,7 @@ async def main_async(args: argparse.Namespace) -> int:
                 json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"明细已写入 {args.out}")
         elif args.verbose:
-            # 未指定输出文件时，把漏召回明细直接打到终端，方便当场看「为什么没命中」。
+            # 未指定输出文件时把漏召回明细打到终端，便于当场排查未命中原因
             for mode in modes:
                 for miss in report[mode]["misses"]:
                     print(f"[{mode}] MISS {miss['q']} 期望={miss['expect']}")
@@ -339,8 +276,7 @@ async def main_async(args: argparse.Namespace) -> int:
 
 
 async def _check_legacy_collection_exists() -> None:
-    """检查旧向量集合是否存在（不存在则 baseline 无意义）。
-    """
+    """检查旧向量集合是否存在，不存在则 baseline 模式无意义"""
     import psycopg
 
     def _count():
@@ -358,14 +294,7 @@ async def _check_legacy_collection_exists() -> None:
 
 
 def main() -> int:
-    """命令行入口。
-
-    Returns:
-        进程退出码。
-
-    Raises:
-        SystemExit: 参数非法时由 argparse 抛出。
-    """
+    """命令行入口，返回进程退出码"""
     parser = argparse.ArgumentParser(description="RAG 召回率评测")
     parser.add_argument("--mode", choices=list(_MODES), default=None, help="只跑指定模式")
     parser.add_argument("--validate", action="store_true", help="只校验评测集期望子串是否存在")

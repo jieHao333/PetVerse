@@ -1,8 +1,6 @@
-"""会话与消息持久化（PostgreSQL）。
+"""会话与消息持久化（PostgreSQL）：会话表 `chat_session` 与消息表 `chat_message`，供前端回放对话历史。
 
-为前端提供可回放的对话历史——会话表 ``chat_session`` 与消息表 ``chat_message``。
-与 LangGraph checkpoint 的分工：checkpoint 存「给模型看的上下文」，本模块存「给人看的历史」，
-两者独立写入，任一方故障都不影响另一方。
+与 LangGraph checkpoint 分工：checkpoint 存「给模型看的上下文」，本模块存「给人看的历史」，独立写入互不影响。
 """
 
 import asyncio
@@ -17,19 +15,17 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# 会话标题取首条用户消息的前 N 个字；列宽为 64，这里提前收窄以适配列表展示。
+# 标题取首条用户消息前 N 字；列宽 64，提前收窄以适配列表展示。
 TITLE_MAX_LEN = 30
 
-# 建表失败后的冷却时间：PG 未就绪时每次请求都去重试建表会拖慢主链路，
-# 冷却期内直接判定「不可用」，到期后自动再试（PG 恢复无需重启服务）。
+# 建表失败后的冷却秒数：冷却期内直接判定不可用，到期自动重试，PG 恢复无需重启。
 _TABLES_RETRY_COOLDOWN = 30.0
 
 _pool: Optional[ConnectionPool] = None
 _tables_ready = False
 _last_tables_try = 0.0
 
-# 建表语句全部幂等（IF NOT EXISTS / ADD COLUMN IF NOT EXISTS），可在任意时刻重复执行，
-# 因此既能用于首次部署，也能用于老库平滑升级。
+# 建表语句全部幂等，可任意时刻重复执行，兼作首次部署与老库平滑升级。
 _SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS chat_session (
          id          BIGSERIAL   PRIMARY KEY,
@@ -63,29 +59,21 @@ _SCHEMA_STATEMENTS = (
 
 
 def _init_sync() -> None:
-    """同步创建连接池（供 ``asyncio.to_thread`` 调用）。
-
-    Raises:
-        Exception: 连接池构造失败时抛出，由 ``init`` 捕获并降级。
-    """
+    """同步创建连接池（供 `asyncio.to_thread` 调用），构造失败由 `init` 捕获并降级。"""
     global _pool
     _pool = ConnectionPool(
         conninfo=settings.pg_dsn,
         min_size=settings.PG_POOL_MIN,
         max_size=settings.PG_POOL_MAX,
         timeout=5.0,
-        # open=False + open(wait=False)：不在启动时阻塞等待连接，
-        # PG 暂时不可达也能把服务拉起来（后续由池自身重连）。
+        # open=False + open(wait=False)：不阻塞等待连接，PG 不可达也能拉起服务，后续由池自身重连。
         open=False,
     )
     _pool.open(wait=False)
 
 
 async def init() -> None:
-    """初始化连接池并确保业务表存在。
-
-    失败不抛出：持久化不可用时服务仍应启动（历史为空、写入静默失败）。
-    """
+    """初始化连接池并确保业务表存在；失败不抛出，持久化不可用时服务仍可启动。"""
     global _pool
     try:
         await asyncio.to_thread(_init_sync)
@@ -99,11 +87,7 @@ async def init() -> None:
 
 
 async def _ensure_tables() -> bool:
-    """确保业务表就绪（带冷却的惰性建表）。
-
-    Returns:
-        True 表示表已就绪，可以执行 SQL；False 表示当前不可用。
-    """
+    """确保业务表就绪（带冷却的惰性建表），返回是否可执行 SQL。"""
     global _tables_ready, _last_tables_try
     if _tables_ready:
         return True
@@ -132,8 +116,7 @@ async def _ensure_tables() -> bool:
 
 
 async def close() -> None:
-    """关闭连接池。
-    """
+    """关闭连接池。"""
     global _pool
     # 先摘引用再关闭：即使 close 卡住，后续请求也不会再拿到已失效的池。
     pool, _pool = _pool, None
@@ -145,18 +128,9 @@ async def close() -> None:
 
 
 async def _run(sql: str, params: tuple = (), fetch: bool = False):
-    """在连接池上执行单条 SQL。
+    """在连接池上执行单条 SQL，`fetch=True` 时返回查询结果行。
 
-    Args:
-        sql: SQL 语句（使用 ``%s`` 占位符）。
-        fetch: True 时返回 ``fetchall()`` 结果，否则返回 None。
-
-    Returns:
-        查询结果行列表；``fetch=False`` 时为 None。
-
-    Raises:
-        RuntimeError: 表尚未就绪时抛出，让调用方走各自的降级分支。
-        Exception: 透传 psycopg 异常。
+    表未就绪时抛 `RuntimeError` 让调用方降级，psycopg 异常原样透传。
     """
     if not await _ensure_tables():
         raise RuntimeError("PostgreSQL 未就绪")
@@ -171,17 +145,9 @@ async def _run(sql: str, params: tuple = (), fetch: bool = False):
 
 
 async def _run_tx(statements: List[tuple]) -> None:
-    """在单个事务中顺序执行多条 SQL（全成或全败）。
+    """在单个事务中顺序执行多条 SQL（全成或全败），避免一轮问答留下半截历史。
 
-    一轮问答要写「用户消息 + 助手消息 + 更新会话时间」，中途失败会留下半截历史，
-    因此必须包在事务里。
-
-    Args:
-        statements: ``(sql, params)`` 列表。
-
-    Raises:
-        RuntimeError: 表尚未就绪时抛出。
-        Exception: 透传 psycopg 异常（事务自动回滚）。
+    表未就绪时抛 `RuntimeError`，psycopg 异常透传并自动回滚。
     """
     if not await _ensure_tables():
         raise RuntimeError("PostgreSQL 未就绪")
@@ -197,17 +163,9 @@ async def _run_tx(statements: List[tuple]) -> None:
 
 
 async def create_session(user_id: int, pet_id: int, title: str = "") -> int:
-    """新建会话。
+    """新建会话并返回自增 ID；`pet_id` 为 0 表示未指定宠物，`title` 为空时用「新会话」。
 
-    Args:
-        pet_id: 关联宠物 ID；0 表示未指定宠物。
-        title: 初始标题；为空时用「新会话」，等首条消息写入时再替换。
-
-    Returns:
-        新会话自增 ID。
-
-    Raises:
-        RuntimeError: 持久化不可用时抛出（会话是后续所有操作的前提，不能静默失败）。
+    持久化不可用时抛出，会话是后续所有操作的前提，不能静默失败。
     """
     # 按列宽截断，避免超长标题触发数据库长度错误。
     clean_title = (title or "").strip()[:TITLE_MAX_LEN] or "新会话"
@@ -218,15 +176,11 @@ async def create_session(user_id: int, pet_id: int, title: str = "") -> int:
 
 
 async def list_sessions(user_id: int) -> List[dict]:
-    """列出用户的全部会话（跨宠物，最近活跃在前）。
+    """列出用户的全部会话（跨宠物，最近活跃在前）；时间字段为 Unix 秒，`petId` 转字符串保持历史契约。
 
-    Returns:
-        会话字典列表，时间字段为 Unix 秒；``petId`` 统一转字符串与历史契约保持一致。
-
-    Raises:
-        Exception: 透传数据库异常（路由层转成统一错误报文）。
+    数据库异常透传，由路由层转成统一错误报文。
     """
-    # 时间在 SQL 侧直接转 epoch 秒，省掉 Python 侧的时区换算（TIMESTAMPTZ → 本地时区易错）。
+    # 时间在 SQL 侧直接转 epoch 秒，省掉 Python 侧易错的 TIMESTAMPTZ 时区换算。
     sql = ("SELECT id, pet_id, title, "
            "EXTRACT(EPOCH FROM create_time)::bigint, EXTRACT(EPOCH FROM update_time)::bigint "
            "FROM chat_session WHERE user_id=%s ORDER BY update_time DESC, id DESC")
@@ -237,15 +191,7 @@ async def list_sessions(user_id: int) -> List[dict]:
 
 
 async def get_session(user_id: int, session_id: int) -> Optional[dict]:
-    """查询会话基本信息，同时充当归属校验。
-
-    Returns:
-        会话字典；不存在或不属于该用户时返回 None（两种情况刻意不区分，
-        避免通过错误信息探测他人会话是否存在）。
-
-    Raises:
-        Exception: 透传数据库异常。
-    """
+    """查询会话基本信息，同时充当归属校验；不存在或不属于该用户时一律返回 None，避免被探测。"""
     rows = await _run(
         "SELECT id, pet_id, title FROM chat_session WHERE id=%s AND user_id=%s",
         (session_id, user_id), fetch=True)
@@ -256,13 +202,9 @@ async def get_session(user_id: int, session_id: int) -> Optional[dict]:
 
 
 async def delete_session(user_id: int, session_id: int) -> None:
-    """删除会话及其全部消息。
+    """删除会话及其全部消息，两条 DELETE 同事务，避免留下孤儿消息或空会话。
 
-    两条 DELETE 放在同一事务里：只删会话会留下孤儿消息，只删消息会留下空会话。
-    checkpoint 记忆由调用方并发清理（见 ``chat.delete_session``）。
-
-    Raises:
-        Exception: 透传数据库异常。
+    checkpoint 记忆由调用方清理（见 `chat.delete_session`），数据库异常透传。
     """
     await _run_tx([
         ("DELETE FROM chat_message WHERE session_id=%s AND user_id=%s", (session_id, user_id)),
@@ -284,14 +226,7 @@ def _turn_statements(user_id: int, pet_id: int, session_id: int,
                      refs: Optional[list] = None) -> List[tuple]:
     """组装一轮问答的 SQL 列表（用户消息 + 可选助手消息 + 会话标题/时间维护）。
 
-    Args:
-        reply: 助手回复文本；为空时不写助手消息（被中断且零产出时只保留提问）。
-        interrupted: 该条助手消息是否为「生成中被中止」。
-        attachments: 用户消息携带的附件，落 ``attachments`` JSONB。
-        refs: 助手消息引用的知识库来源，落 ``refs`` JSONB。
-
-    Returns:
-        ``(sql, params)`` 组成的语句列表。
+    `reply` 为空时不写助手消息；`attachments` / `refs` 分别落用户消息与助手消息的 JSONB。
     """
     att_json = json.dumps(attachments or [], ensure_ascii=False)
     refs_json = json.dumps(refs or [], ensure_ascii=False)
@@ -309,12 +244,7 @@ async def save_turn(user_id: int, pet_id: int, session_id: int,
                     user_msg: str, reply: str, interrupted: bool = False,
                     attachments: Optional[list] = None,
                     refs: Optional[list] = None) -> None:
-    """保存一轮问答（失败仅记日志，不影响本次对话）。
-
-    Args:
-        interrupted: 回复是否被中止（前端据此渲染「已停止」标记）。
-        refs: 回复引用的知识库来源列表。
-    """
+    """保存一轮问答，失败仅记日志不影响对话；`interrupted` 标记回复是否被中止。"""
     try:
         await _run_tx(_turn_statements(user_id, pet_id, session_id,
                                        user_msg, reply, interrupted, attachments, refs))
@@ -326,14 +256,9 @@ async def save_turn_if_exists(user_id: int, pet_id: int, session_id: int,
                               user_msg: str, reply: str, interrupted: bool = False,
                               attachments: Optional[list] = None,
                               refs: Optional[list] = None) -> None:
-    """仅当会话仍然存在时保存一轮问答。
+    """仅当会话仍然存在时保存一轮问答，用于断流 / 停止生成的收尾路径。
 
-    用于「客户端中途断开 / 用户点停止生成」的收尾路径：此时会话可能已被用户删除，
-    无条件写入会因外键缺失而失败，或在无外键的表结构下写出孤儿数据。
-
-    Args:
-        reply: 已产出的部分回复（可为空串）。
-        interrupted: 固定传 True 的场景见 ``chat._persist_interrupted``。
+    此时会话可能已被删除，无条件写入会因外键缺失失败或写出孤儿数据。
     """
     try:
         # 先做存在性检查而非依赖外键报错：报错会污染日志且无法区分「会话已删」与真实故障。
@@ -349,18 +274,12 @@ async def save_turn_if_exists(user_id: int, pet_id: int, session_id: int,
 
 
 async def read_history(user_id: int, session_id: int, limit: Optional[int] = None) -> List[dict]:
-    """读取会话历史（时间正序）。
+    """读取会话历史（时间正序），`limit` 只取最近 N 条、None 表示全部。
 
-    Args:
-        limit: 只取最近 N 条；None 表示全部。
-
-    Returns:
-        消息字典列表（role / content / petId / attachments / refs / ts / interrupted）。
-        读取失败时返回空列表——历史缺失只影响上下文，不应让接口 500。
+    读取失败返回空列表：历史缺失只影响上下文，不应让接口 500。
     """
     if limit is not None and limit > 0:
-        # 先按倒序取最近 N 条，再在外层翻回正序：直接正序 + LIMIT 会拿到「最早的 N 条」，
-        # 那是错误的窗口方向。两层排序都带 id 兜底，避免同秒消息顺序不稳。
+        # 先倒序取最近 N 条，再在外层翻回正序：直接正序 LIMIT 会拿到「最早的 N 条」；两层排序都带 id 兜底。
         sql = ("SELECT role, content, pet_id, attachments, refs, EXTRACT(EPOCH FROM create_time)::bigint AS ts, interrupted FROM ("
                "  SELECT id, role, content, pet_id, attachments, refs, interrupted, create_time FROM chat_message "
                "  WHERE user_id=%s AND session_id=%s ORDER BY create_time DESC, id DESC LIMIT %s"
@@ -382,17 +301,7 @@ async def read_history(user_id: int, session_id: int, limit: Optional[int] = Non
 
 
 def _clean_json_list(raw) -> list:
-    """把 JSONB 列读出的值统一成列表。
-
-    psycopg 通常已把 JSONB 解析为 Python 对象，但历史数据或手工改库可能留下字符串，
-    因此两种形态都要兼容。
-
-    Args:
-        raw: 列值（list / str / None）。
-
-    Returns:
-        列表；无法解析时返回空列表。
-    """
+    """把 JSONB 列读出的值统一成列表，兼容 psycopg 已解析对象与历史遗留字符串。"""
     if isinstance(raw, list):
         return raw
     if isinstance(raw, str):
@@ -405,17 +314,7 @@ def _clean_json_list(raw) -> list:
 
 
 def _clean_attachments(raw) -> list:
-    """把附件列值统一成「结构合法的附件列表」。
-
-    与 ``_clean_json_list`` 的差别：这里逐项校验 ``type`` 与 ``url`` 是否存在，
-    避免脏数据传到前端后渲染出坏图 / 空附件卡片。
-
-    Args:
-        raw: 列值（list / str / None）。
-
-    Returns:
-        合法附件字典列表。
-    """
+    """把附件列值统一成结构合法的附件列表，逐项校验 `type` 与 `url`，避免前端渲染出坏图。"""
     if isinstance(raw, list):
         return [a for a in raw if isinstance(a, dict) and a.get("type") and a.get("url")]
     if isinstance(raw, str):

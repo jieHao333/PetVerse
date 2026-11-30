@@ -1,11 +1,7 @@
-"""MySQL → PostgreSQL 一次性数据迁移脚本。
+"""MySQL → PostgreSQL 一次性数据迁移脚本：迁移 `chat_session` / `chat_message` 两张表。
 
-把旧版存在 MySQL 里的 ``chat_session`` / ``chat_message`` 搬到 PostgreSQL，
-保留原会话 ID（前端历史链接与 checkpoint 的 thread_id 都依赖它），并修正自增序列。
-
-幂等性：插入使用 ``ON CONFLICT (id) DO NOTHING``，重复执行不会产生重复数据，
-只会报告「已存在跳过 N 条」。迁移完成后无需额外处理 checkpoint 记忆——
-它按会话 ID 直接沿用。
+保留原会话 ID（前端历史链接与 checkpoint 的 `thread_id` 都依赖它）并修正自增序列；
+插入使用 `ON CONFLICT (id) DO NOTHING`，重复执行只报告「已存在跳过 N 条」。
 """
 
 import asyncio
@@ -25,8 +21,7 @@ from app import persistence  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.logging_setup import setup_logging  # noqa: E402
 
-# 源库时间戳通常是「本地时间但无时区」，用当前进程的时区补上 tzinfo，
-# 否则写入 TIMESTAMPTZ 时会被当成 UTC，导致历史消息时间偏移数小时。
+# 源库时间戳是「本地时间无时区」，须补 tzinfo，否则写入 TIMESTAMPTZ 会被当成 UTC 偏移数小时
 _LOCAL_TZ = datetime.now().astimezone().tzinfo
 
 
@@ -48,29 +43,14 @@ class _MySQLSource(BaseSettings):
 
 
 def _localize(dt: datetime) -> datetime:
-    """给无时区的时间戳补上本地时区。
-
-    Args:
-        dt: 源库读出的时间（可能为 None）。
-
-    Returns:
-        带时区的时间；已有时区或为 None 时原样返回。
-    """
+    """给无时区的时间戳补上本地时区，已有时区或为 `None` 时原样返回"""
     if dt is None or dt.tzinfo is not None:
         return dt
     return dt.replace(tzinfo=_LOCAL_TZ)
 
 
 async def _read_mysql() -> Tuple[List[tuple], List[tuple]]:
-    """读取源库的会话与消息。
-
-    Returns:
-        ``(sessions, messages)`` 两个元组列表。按 id 升序读取，保证迁移顺序稳定。
-
-    Raises:
-        SystemExit: 未安装 aiomysql 或连接源库失败（迁移是可选操作，
-            源库不可用时直接退出并说明即可）。
-    """
+    """读取源库的会话与消息，按 id 升序保证迁移顺序稳定"""
     try:
         import aiomysql
     except ImportError:
@@ -103,16 +83,9 @@ async def _read_mysql() -> Tuple[List[tuple], List[tuple]]:
 
 
 def _write_pg(sessions: List[tuple], messages: List[tuple]) -> Tuple[int, int]:
-    """把数据写入 PostgreSQL。
+    """把数据写入 PostgreSQL，返回 `(新增会话数, 新增消息数)`，已存在记录不计入。
 
-    显式带上主键 id 插入（而不是让 PG 重新生成），这样会话 ID、消息归属、
-    checkpoint 的 thread_id 都能原样沿用。
-
-    Returns:
-        ``(新增会话数, 新增消息数)``；已存在的记录不计入。
-
-    Raises:
-        Exception: 透传 psycopg 异常（整个事务回滚，不会留下半截数据）。
+    显式带上主键 id 插入，使会话 ID、消息归属与 checkpoint 的 `thread_id` 原样沿用。
     """
     import psycopg
 
@@ -122,8 +95,7 @@ def _write_pg(sessions: List[tuple], messages: List[tuple]) -> Tuple[int, int]:
     ins_message = ("INSERT INTO chat_message "
                    "(id, user_id, pet_id, session_id, role, content, interrupted, create_time) "
                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING")
-    # 手工写入 id 不会推进 BIGSERIAL 的序列，必须把序列重设到 MAX(id) 之后，
-    # 否则应用后续插入会撞上已存在的主键。
+    # 手工写 id 不推进 BIGSERIAL 序列，须重设到 MAX(id) 之后，否则后续插入会撞主键
     seq_sql = ("SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
                "COALESCE((SELECT MAX(id) FROM {table}), 0) + 1, false)")
 
@@ -146,8 +118,7 @@ def _write_pg(sessions: List[tuple], messages: List[tuple]) -> Tuple[int, int]:
 
 
 async def main() -> None:
-    """迁移主流程：读源库 → 确保目标表存在 → 写入 → 打印统计。
-    """
+    """执行迁移主流程：读源库、确保目标表存在、写入并打印统计"""
     setup_logging()
     sessions, messages = await _read_mysql()
     print(f"读取完成: 会话 {len(sessions)} 条, 消息 {len(messages)} 条")

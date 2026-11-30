@@ -1,16 +1,7 @@
-"""对话模型的运行时注册表：把「当前用哪个模型」从硬编码配置变成可热切换的数据。
+"""对话模型的运行时注册表：「供应商 + 模型」两级配置，全局只有一个生效模型指针 `ai_model_setting`。
 
-设计参照 ZCode / Zed 一类的成熟 Agent 客户端——「供应商（Provider）+ 模型（Model）」两级：
-供应商描述协议（OpenAI ``/chat/completions`` 或 Anthropic ``/v1/messages``）、Base URL 与
-API Key，其下挂多个模型 ID；全局只有一个「当前生效模型」指针（``ai_model_setting``）。
-管理员在「AI 扩展 → 模型」页切换后立即失效缓存，下一轮对话即生效，无需重启服务。
-
-解析顺序：数据库里已启用且配置完整的生效模型 → ``.env`` 的 ``LLM_*``。后者的存在保证
-「没配过模型」和「PostgreSQL 暂时不可用」两种情况下对话都能继续跑，不会因为管理端配置
-缺失而整体不可用。
-
-对外只暴露两件事：``current()`` 给出本轮该用哪套配置，``chat_client()`` / ``vision_client()``
-给出可直接调用的 LangChain 客户端（按配置签名缓存，配置一变就重建）。
+管理员切换后立即失效缓存、下一轮对话即生效；解析顺序为数据库生效模型 → `.env` 的 `LLM_*` 回落，保证没配过模型或 PostgreSQL 不可用时对话仍可继续。
+对外只提供 `current()` 取本轮配置、`chat_client()` / `vision_client()` 取按配置签名缓存的客户端。
 """
 
 import asyncio
@@ -23,8 +14,7 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# 数据库配置的进程内缓存 TTL（秒）：管理接口写入会显式 invalidate，
-# TTL 只用于兜底多 worker 部署下其他进程的最终一致。
+# 进程内缓存 TTL（秒）：管理接口写入会显式 invalidate，TTL 只兜底多 worker 部署下其他进程的最终一致。
 _CACHE_TTL = 60.0
 
 # 供应商协议：openai = OpenAI 兼容 /chat/completions；anthropic = Anthropic Messages。
@@ -88,19 +78,7 @@ class RuntimeModel:
 def normalize_base_url(protocol: str, url: str) -> str:
     """把管理员填的地址规整成 SDK 需要的形态。
 
-    两家 SDK 的语义不同，粘贴错的后果是一个 404 而不是明确的报错，所以在这里统一纠正：
-
-    - OpenAI 兼容：``base_url`` 会被拼上 ``/chat/completions``，所以要保留 ``/v1`` 这类前缀，
-      但要剥掉误粘的完整路径 ``/chat/completions``；
-    - Anthropic：SDK 自己拼 ``/v1/messages``，``base_url`` 必须以 ``/v1`` 之前的部分收尾，
-      因此剥掉结尾的 ``/v1``（官方与多数网关都是「不带 /v1」的写法）。
-
-    Args:
-        protocol: ``openai`` / ``anthropic``。
-        url: 管理员填写的原始地址。
-
-    Returns:
-        规整后的地址；输入为空时返回空串。
+    OpenAI 兼容保留 `/v1` 前缀但剥掉误粘的 `/chat/completions`；Anthropic SDK 自行拼 `/v1/messages`，故剥掉结尾的 `/v1`；输入为空返回空串。
     """
     base = (url or "").strip().rstrip("/")
     if not base:
@@ -117,11 +95,7 @@ def normalize_base_url(protocol: str, url: str) -> str:
 
 
 def mask_key(key: str) -> str:
-    """API Key 脱敏（管理页只展示尾号，避免凭证回显到浏览器与日志）。
-
-    Returns:
-        形如 ``sk-…a8a9`` 的掩码；未配置时返回空串。
-    """
+    """API Key 脱敏，只展示尾号（形如 `sk-…a8a9`），避免凭证回显到浏览器与日志；未配置时返回空串。"""
     raw = (key or "").strip()
     if not raw:
         return ""
@@ -131,7 +105,7 @@ def mask_key(key: str) -> str:
 
 
 def _env_runtime() -> RuntimeModel:
-    """``.env`` 回落配置（协议固定 OpenAI 兼容，与改造前一致）。"""
+    """`.env` 回落配置（协议固定 OpenAI 兼容，与改造前一致）。"""
     return RuntimeModel(
         source="env",
         provider_id=0,
@@ -147,11 +121,7 @@ def _env_runtime() -> RuntimeModel:
 
 
 def _pick_model(provider: dict, model_id: str) -> Optional[dict]:
-    """在供应商的模型清单里按 ID 找一项。
-
-    Returns:
-        模型字典（id / label / vision / maxTokens）；找不到时返回 None。
-    """
+    """在供应商的模型清单里按 ID 找一项，找不到时返回 None。"""
     for item in provider.get("models") or []:
         if isinstance(item, dict) and str(item.get("id") or "").strip() == model_id:
             return item
@@ -159,11 +129,7 @@ def _pick_model(provider: dict, model_id: str) -> Optional[dict]:
 
 
 async def _resolve() -> RuntimeModel:
-    """读数据库解析当前模型；任何一步不成立都回落到 ``.env``。
-
-    Returns:
-        生效配置。数据库不可用时 ``note`` 记录回落原因，便于排障。
-    """
+    """读数据库解析当前模型，任何一步不成立都回落到 `.env`；`note` 记录回落原因便于排障。"""
     from app import ext_store
 
     if not ext_store.available():
@@ -207,11 +173,7 @@ async def _resolve() -> RuntimeModel:
 
 
 async def current() -> RuntimeModel:
-    """取当前生效模型（带 TTL 缓存与并发合并）。
-
-    Returns:
-        ``RuntimeModel``；首次调用会读一次数据库。
-    """
+    """取当前生效模型（带 TTL 缓存与并发合并），首次调用会读一次数据库。"""
     global _cache
     now = time.monotonic()
     if _cache is not None and now - _cache[0] < _CACHE_TTL:
@@ -236,10 +198,9 @@ async def prime() -> RuntimeModel:
 
 
 def invalidate() -> None:
-    """让配置缓存立即过期（管理端切换 / 增删改后调用），下一轮对话重新解析。
+    """让配置缓存立即过期，下一轮对话重新解析（管理端切换 / 增删改后调用）。
 
-    注意是「过期」而不是「清空」：同步读缓存的地方（``settings.is_mock``、``protocol``）
-    在异步刷新完成前仍能拿到上一次可用的配置，不会瞬间退回 mock 模式。
+    是「过期」而非清空：同步读缓存处（`settings.is_mock`、`protocol`）仍能拿到上一次可用配置，不会瞬间退回 mock 模式。
     """
     global _cache
     if _cache is not None:
@@ -247,16 +208,12 @@ def invalidate() -> None:
 
 
 def _cached() -> Optional[RuntimeModel]:
-    """同步读缓存（不触发数据库访问），供 ``settings`` 的属性判断使用。"""
+    """同步读缓存（不触发数据库访问），供 `settings` 的属性判断使用。"""
     return _cache[1] if _cache else None
 
 
 def is_configured() -> bool:
-    """是否具备可用的模型凭证（用于替代「Key 为空即 mock」的静态判断）。
-
-    Returns:
-        True 表示能调真实模型：缓存已解析出配置时以它为准，否则看 ``.env``。
-    """
+    """是否具备可用的模型凭证（替代「Key 为空即 mock」的静态判断）；缓存已解析时以缓存为准，否则看 `.env`。"""
     cfg = _cached()
     if cfg is not None:
         return bool(cfg.api_key.strip() and cfg.model.strip())
@@ -264,7 +221,7 @@ def is_configured() -> bool:
 
 
 def _env_vision_configured() -> bool:
-    """``.env`` 里是否单独配了视觉模型（三项齐全）。"""
+    """`.env` 里是否单独配了视觉模型（三项齐全）。"""
     return bool(settings.LLM_VISION_MODEL.strip()
                 and settings.LLM_VISION_API_KEY.strip()
                 and settings.LLM_VISION_BASE_URL.strip())
@@ -273,15 +230,7 @@ def _env_vision_configured() -> bool:
 async def vision_ready() -> bool:
     """本轮是否具备看图能力。
 
-    判定只看「这一轮实际用哪套配置」，不做跨配置借用：
-
-    - 管理端选中的模型：以模型行上的「支持图片」勾选为准，没勾就退化为文字占位；
-    - 兜底到 ``.env`` 时：用 ``LLM_VISION_*``（改造前的老配置，保持兼容）。
-
-    这样切换模型后的行为是可预期的——不会出现「对话换成 A、看图却偷偷用了 B」。
-
-    Returns:
-        True 表示图片可以真正送进模型。
+    只看本轮实际使用的配置、不跨配置借用：管理端模型以「支持图片」勾选为准，兜底 `.env` 时用 `LLM_VISION_*`（保持旧配置兼容）。
     """
     if settings.MOCK_CHAT:
         return False
@@ -292,7 +241,7 @@ async def vision_ready() -> bool:
 
 
 def vision_ready_cached() -> bool:
-    """``vision_ready`` 的同步版本（仅供 ``settings`` 属性使用，不访问数据库）。"""
+    """`vision_ready` 的同步版本（仅供 `settings` 属性使用，不访问数据库）。"""
     if settings.MOCK_CHAT:
         return False
     cfg = _cached()
@@ -303,21 +252,9 @@ def vision_ready_cached() -> bool:
 
 def _build_client(cfg: RuntimeModel, *, max_tokens: Optional[int] = None,
                   streaming: bool = True, timeout: float = 60.0, max_retries: int = 1):
-    """按协议构造 LangChain 客户端。
+    """按协议构造 LangChain 客户端；`max_tokens` 为 None 时取配置值，`streaming=False` 供测试链路使用。
 
-    Args:
-        cfg: 生效配置。
-        max_tokens: 覆盖长度上限；None 表示用配置里的值。
-        streaming: 对话链路必须为 True（SSE 逐字下发），连通性测试用 False。
-        timeout: 单次请求超时（秒）。
-        max_retries: SDK 层重试次数；测试链路用 0，避免超时被翻倍。
-
-    Returns:
-        ``ChatOpenAI`` 或 ``ChatAnthropic`` 实例。
-
-    Raises:
-        ImportError: 对应 SDK 未安装（Anthropic 需 ``langchain-anthropic``）。
-        ValueError: 协议未知（脏数据）。
+    协议未知（脏数据）时抛 `ValueError`，SDK 未安装时抛 `ImportError`。
     """
     limit = max_tokens or cfg.max_tokens or settings.LLM_MAX_TOKENS
     # 部分本地推理服务（Ollama / vLLM）不校验 Key，但 OpenAI SDK 要求非空串。
@@ -355,11 +292,7 @@ def _build_client(cfg: RuntimeModel, *, max_tokens: Optional[int] = None,
 
 
 async def chat_client():
-    """取（并缓存）对话客户端；配置变化时自动重建。
-
-    Returns:
-        LangChain 聊天模型实例（``streaming=True``）。
-    """
+    """取（并缓存）流式对话客户端，配置签名变化时自动重建。"""
     global _chat_client
     cfg = await current()
     sig = cfg.signature(streaming=True)
@@ -371,14 +304,9 @@ async def chat_client():
 
 
 async def oneshot_client():
-    """取（并缓存）非流式客户端：结构化输出与一次性文本调用专用。
+    """取（并缓存）非流式客户端，供结构化输出与一次性文本调用。
 
-    不能复用 ``chat_client``：它强制 ``streaming=True``（对话链路要 SSE 逐字下发）。
-    部分 Anthropic 兼容网关对流式工具调用的分片（``input_json_delta``）组装有缺陷，
-    会返回 200 但工具参数为空；结构化调用改走非流式请求可绕开这类网关 bug。
-
-    Returns:
-        LangChain 聊天模型实例（``streaming=False``）。
+    不能复用 `chat_client`：它强制流式，而部分 Anthropic 兼容网关对流式工具调用的分片组装有缺陷，非流式可绕开。
     """
     global _oneshot_client
     cfg = await current()
@@ -394,12 +322,7 @@ async def oneshot_client():
 async def vision_client():
     """取（并缓存）看图用的客户端。
 
-    Returns:
-        管理端模型支持图片时返回该模型的对话客户端；兜底到 ``.env`` 时返回
-        ``LLM_VISION_*`` 对应的客户端。
-
-    Raises:
-        RuntimeError: 当前模型不支持图片，且 ``.env`` 也没有可用的视觉模型。
+    管理端模型支持图片时复用对话客户端，兜底 `.env` 时用 `LLM_VISION_*`；不可用时抛 `RuntimeError`。
     """
     global _vision_client
     cfg = await current()
@@ -431,14 +354,7 @@ async def vision_client():
 
 
 def friendly_error(exc: Exception) -> str:
-    """把 SDK 异常翻译成管理员能据此动手的中文提示。
-
-    Args:
-        exc: 底层 SDK / 网络异常。
-
-    Returns:
-        一句话原因（截断到 200 字），可直接展示在管理页。
-    """
+    """把 SDK 异常翻译成管理员能据此动手的中文提示，返回截断到 200 字的一句话原因。"""
     status = getattr(exc, "status_code", None)
     text = str(exc).strip()
     low = text.lower()
@@ -469,16 +385,7 @@ def friendly_error(exc: Exception) -> str:
 async def test_connection(provider: dict, model_id: str) -> Dict[str, Any]:
     """对指定供应商的某个模型发一次最小请求，验证「地址 + Key + 模型」三者都通。
 
-    Args:
-        provider: 供应商配置（可含尚未入库的表单值）。
-        model_id: 要测试的模型 ID。
-
-    Returns:
-        ``{model, protocol, latencyMs, reply}``。
-
-    Raises:
-        ValueError: 供应商配置不完整（缺地址 / Key / 模型）。
-        Exception: 底层调用失败（由路由层用 ``friendly_error`` 转成中文提示）。
+    返回 `{model, protocol, latencyMs, reply}`；供应商配置不完整抛 `ValueError`，底层失败由路由层用 `friendly_error` 转中文提示。
     """
     protocol_name = provider.get("protocol") or PROTOCOL_OPENAI
     base_url = normalize_base_url(protocol_name, provider.get("baseUrl") or "")

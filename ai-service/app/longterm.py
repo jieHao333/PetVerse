@@ -1,11 +1,6 @@
-"""长期记忆的抽取与维护。
+"""长期记忆的抽取与维护：每轮对话后判断是否产生值得长期记住的信息，并落成 add / update / delete。
 
-每轮对话结束后，异步判断「本轮是否产生了值得长期记住的信息」，并把模型的判断结果
-落成 add / update / delete 操作。与 ``app.memstore`` 的分工：memstore 管存储，本模块管
-「记什么、怎么改」。
-
-记忆清单会作为「既有记忆」一并发给模型，使其能判断「该新增还是该更新某条」，
-避免同一事实被反复 add 成多条。
+与 `app.memstore` 分工：memstore 管存储，本模块管「记什么、怎么改」；既有记忆清单会一并发给模型，避免同一事实被反复 add。
 """
 
 import logging
@@ -28,11 +23,7 @@ _MAX_OPS = 8
 
 
 async def _existing_lines(user_id: int, pet_id: int) -> list[tuple[str, str, str]]:
-    """取出既有记忆清单，供模型对比去重。
-
-    Returns:
-        ``(key, 归属标签, 内容)`` 三元组列表；store 不可用时返回空列表。
-    """
+    """取出既有记忆清单供模型对比去重，返回 `(key, 归属标签, 内容)` 列表；store 不可用时为空列表。"""
     lines: list[tuple[str, str, str]] = []
     store = memstore.get_store()
     if store is None:
@@ -53,13 +44,7 @@ async def extract_and_apply(user_id: int, pet_id: int, pet_name: str,
                             user_msg: str, reply: str) -> None:
     """抽取本轮对话中的长期信息并写回存储。
 
-    该函数设计为「可失败的后台任务」：任何异常都在内部吞掉并记日志，
-    因为它跑在对话流结束之后，失败不该影响用户已经看到的回复。
-
-    Args:
-        pet_id: 当前会话关联的宠物 ID（决定 pet 级记忆写入哪个命名空间）。
-        pet_name: 宠物名，写入记忆条目以便跨宠物展示时区分。
-        user_msg: 本轮用户消息（已含附件描述）。
+    设计为可失败的后台任务：跑在对话流结束之后，异常内部吞掉并记日志，不影响用户已看到的回复；`pet_name` 随条目落库便于跨宠物区分。
     """
     try:
         existing = await _existing_lines(user_id, pet_id)
@@ -142,11 +127,7 @@ async def extract_and_apply(user_id: int, pet_id: int, pet_name: str,
 
 
 async def list_memories(user_id: int) -> list[dict]:
-    """列出用户的全部长期记忆（用户级 + 所有宠物级），按更新时间倒序。
-
-    Returns:
-        记忆字典列表；store 不可用时为空列表。
-    """
+    """列出用户的全部长期记忆（用户级 + 所有宠物级），按更新时间倒序；store 不可用时为空列表。"""
     items: list[dict] = []
     store = memstore.get_store()
     if store is None:
@@ -177,9 +158,5 @@ async def list_memories(user_id: int) -> list[dict]:
 
 
 def memory_enabled() -> bool:
-    """长期记忆能力是否开启（配置开关 + 存储可用）。
-
-    Returns:
-        True 表示可以读写长期记忆。
-    """
+    """长期记忆能力是否开启：配置开关打开且存储可用。"""
     return settings.MEMORY_ENABLED and memstore.available()

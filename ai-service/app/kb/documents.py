@@ -1,7 +1,6 @@
-"""知识文档解析（md / docx / pdf / doc）。
+"""知识文档解析（md / docx / pdf / doc）：统一解析成带标题层级的 `ParsedDocument`，后续切分与向量化只依赖该中间结构。
 
-把不同格式的文档统一解析成 ``ParsedDocument``——一个带标题层级的小节序列。
-后续的切分、向量化都只依赖这个中间结构，因此新增格式只需在这里加一个解析器。
+新增格式只需在这里加一个解析器。
 """
 
 import hashlib
@@ -14,8 +13,7 @@ from typing import List, Optional, Tuple
 
 SUPPORTED_SUFFIXES = (".md", ".pdf", ".docx", ".doc")
 
-# 物种别名归并表：文档里的写法五花八门（「犬」「dog」「幼猫」），
-# 统一收敛成「猫/狗/通用/其他」四类，检索时的过滤规则才可用。
+# 物种别名归并表：把「犬」「dog」「幼猫」等写法统一收敛成 猫/狗/通用/其他，检索过滤规则才可用。
 _SPECIES_ALIASES = {
     "猫": "猫", "家猫": "猫", "cat": "猫", "kitten": "猫", "幼猫": "猫", "成猫": "猫",
     "狗": "狗", "犬": "狗", "dog": "狗", "puppy": "狗", "幼犬": "狗", "成犬": "狗",
@@ -32,19 +30,11 @@ _DOCX_HEADING = re.compile(r"(?:heading|标题)\s*([1-6])\s*$", re.I)
 
 
 class DocParseError(Exception):
-    """文档解析失败。
-
-    携带面向用户的可读原因（格式不支持、依赖缺失、正文为空等），
-    路由层会把它原样返回给管理员，便于修文档后重传。
-    """
+    """文档解析失败，携带面向用户的可读原因，路由层原样返回给管理员。"""
 
 @dataclass
 class Section:
-    """文档小节：标题路径 + 正文。
-
-    ``path`` 是 ``章 > 节 > 小节`` 形式的层级字符串，既用于片段上下文前缀，
-    也便于在预览里还原结构。
-    """
+    """文档小节，`path` 为 `章 > 节 > 小节` 层级字符串。"""
 
     path: str
     text: str
@@ -66,30 +56,14 @@ class ParsedDocument:
 
     @property
     def char_count(self) -> int:
-        """正文字符总数（不含标题路径），用于列表页展示与规模统计。
-
-        Returns:
-            所有小节文本长度之和。
-        """
+        """正文字符总数（不含标题路径），用于列表页展示与规模统计"""
         return sum(len(s.text) for s in self.sections)
 
 
 def parse_file(path: Path, doc_id: Optional[str] = None,
                title: Optional[str] = None, category: Optional[str] = None,
                species: Optional[List[str]] = None) -> ParsedDocument:
-    """解析磁盘上的文档文件。
-
-    Args:
-        doc_id: 覆盖自动推导的文档 ID（默认取文件名主干）。
-        title: 覆盖文档标题（默认取 front matter / 文档元信息 / 文件名）。
-        species: 覆盖适用物种（会先做归一化）。
-
-    Returns:
-        解析结果，``sha256`` 已按文件原始字节计算。
-
-    Raises:
-        DocParseError: 文件不存在、格式不支持或没有可入库正文。
-    """
+    """解析磁盘上的文档文件，`sha256` 按原始字节计算；显式入参优先于文档内声明的元信息"""
     path = Path(path)
     if not path.is_file():
         raise DocParseError(f"文件不存在：{path}")
@@ -100,8 +74,7 @@ def parse_file(path: Path, doc_id: Optional[str] = None,
             f"不支持的文档格式 {suffix or '(无后缀)'}，目前支持 md / pdf / docx / doc")
 
     raw = path.read_bytes()
-    # 哈希基于原始字节：增量导入靠它判断「内容是否真的变了」，
-    # 用解析后的文本计算会被排版差异干扰。
+    # 哈希基于原始字节：增量导入靠它判断内容是否真的变了，用解析文本计算会被排版差异干扰。
     digest = hashlib.sha256(raw).hexdigest()
     stem = _safe_doc_id(path.stem)
 
@@ -130,18 +103,7 @@ def parse_file(path: Path, doc_id: Optional[str] = None,
 
 
 def parse_bytes(filename: str, data: bytes, **kwargs) -> ParsedDocument:
-    """解析上传的字节内容（无磁盘文件）。
-
-    Args:
-        filename: 原始文件名，用于推断格式与默认 doc_id。
-        **kwargs: 覆盖字段（doc_id / title / category / species）。
-
-    Returns:
-        解析结果，``source`` 固定为上传文件名。
-
-    Raises:
-        DocParseError: 格式不支持或没有可入库正文。
-    """
+    """解析上传的字节内容（无磁盘文件），`source` 固定为上传文件名"""
     suffix = Path(filename).suffix.lower()
     if suffix not in SUPPORTED_SUFFIXES:
         raise DocParseError(
@@ -172,14 +134,7 @@ def parse_bytes(filename: str, data: bytes, **kwargs) -> ParsedDocument:
 
 
 def normalize_species(values) -> List[str]:
-    """把各种写法的物种归一成标准取值。
-
-    Args:
-        values: 字符串（逗号/顿号分隔）或序列；None 视为空。
-
-    Returns:
-        去重后的标准物种列表，取值限定在 猫 / 狗 / 通用 / 其他。
-    """
+    """把各种写法的物种归一成标准取值（猫 / 狗 / 通用 / 其他）并去重"""
     if values is None:
         return []
     if isinstance(values, str):
@@ -192,8 +147,7 @@ def normalize_species(values) -> List[str]:
             continue
         mapped = _SPECIES_ALIASES.get(token)
         if mapped is None:
-            # 别名表未覆盖时的启发式归属：宁可归到「猫/狗」，也不要轻易落到「其他」
-            # （「其他」在检索里几乎不会被任何物种匹配到）。
+            # 别名未覆盖时宁归「猫/狗」也不落「其他」，后者在检索里几乎匹配不到任何物种。
             mapped = "猫" if "猫" in token else ("狗" if ("狗" in token or "犬" in token) else "其他")
         if mapped not in out:
             out.append(mapped)
@@ -201,12 +155,7 @@ def normalize_species(values) -> List[str]:
 
 
 def species_compatible(doc_species: List[str], target: List[str]) -> bool:
-    """判断文档物种是否可用于目标物种的提问。
-
-    Returns:
-        True 表示兼容。任一方为空、或含「通用 / 其他」时不设限——
-        通用文档对所有物种都适用，不能因为标注不全被过滤掉。
-    """
+    """判断文档物种是否可用于目标物种的提问，任一方为空或含「通用 / 其他」时不设限"""
     if not doc_species or not target:
         return True
     if "通用" in doc_species or "其他" in doc_species:
@@ -217,11 +166,7 @@ def species_compatible(doc_species: List[str], target: List[str]) -> bool:
 
 
 def document_text(doc: ParsedDocument) -> str:
-    """把文档还原成纯文本（小节标题 + 正文）。
-
-    Returns:
-        纯文本；小节标题只保留末级。
-    """
+    """把文档还原成纯文本（小节标题 + 正文），小节标题只保留末级"""
     lines = []
     for s in doc.sections:
         if s.path:
@@ -231,18 +176,7 @@ def document_text(doc: ParsedDocument) -> str:
 
 
 def preview_text(path: Path, title: str = "") -> Tuple[str, str]:
-    """生成管理页预览内容。
-
-    Args:
-        path: 原文路径（重新解析，保证排版完整、无切分重叠）。
-        title: 覆盖标题；为空时用文档自身标题。
-
-    Returns:
-        ``(格式, 正文)``：格式为 ``markdown`` 或 ``text``，前端据此决定是否按 Markdown 渲染。
-
-    Raises:
-        DocParseError: 解析失败（调用方会回退到片段拼接）。
-    """
+    """生成管理页预览内容，返回 `(格式, 正文)`，格式为 `markdown` 或 `text` 供前端选择渲染方式"""
     doc = parse_file(path)
     heading = (title or "").strip() or doc.title
     if doc.kind != "md":
@@ -259,23 +193,14 @@ def preview_text(path: Path, title: str = "") -> Tuple[str, str]:
 
 
 def _parse_markdown(raw: bytes, filename: str, stem: str) -> ParsedDocument:
-    """解析 Markdown：front matter + 标题层级切分。
-
-    Args:
-        filename: 原始文件名（作为 ``source``）。
-        stem: 默认 doc_id。
-
-    Returns:
-        解析结果。
-    """
+    """解析 Markdown：front matter + 标题层级切分"""
     text = _decode(raw)
     meta, body = _split_front_matter(text)
 
     title = (meta.get("title") or "").strip()
     category = (meta.get("category") or "").strip()
     species = normalize_species(_split_list(meta.get("species", "")))
-    # aliases 与 tags 合并进同一个词表：两者都是「正文里可能没出现的同义词」，
-    # 对 BM25 召回的价值相同。
+    # aliases 与 tags 合并进同一词表：两者都是正文里可能没出现的同义词，对 BM25 召回等效。
     tags = _split_list(meta.get("tags", "")) + _split_list(meta.get("aliases", ""))
 
     doc = ParsedDocument(doc_id=stem, source=filename, kind="md",
@@ -288,7 +213,7 @@ def _parse_markdown(raw: bytes, filename: str, stem: str) -> ParsedDocument:
     fence = False
 
     def flush(path_headings: List[Tuple[int, str]]) -> None:
-        """把缓冲区内容作为一个小节落盘（空内容不产生小节）。"""
+        """把缓冲区内容作为一个小节落盘（空内容不产生小节）"""
         content = "\n".join(buffer).strip()
         buffer.clear()
         if content:
@@ -323,11 +248,7 @@ def _parse_markdown(raw: bytes, filename: str, stem: str) -> ParsedDocument:
 
 
 def _split_front_matter(text: str) -> Tuple[dict, str]:
-    """分离 YAML front matter 与正文。
-
-    Returns:
-        ``(元信息字典, 正文)``；没有 front matter 时返回 ``({}, 原文)``。
-    """
+    """分离 YAML front matter 与正文，没有 front matter 时返回 `({}, 原文)`"""
     matched = _FRONT_MATTER.match(text)
     if not matched:
         return {}, text
@@ -341,40 +262,19 @@ def _split_front_matter(text: str) -> Tuple[dict, str]:
 
 
 def _split_list(value: str) -> List[str]:
-    """按中英文分隔符拆分列表型元信息。
-
-    Args:
-        value: 原始字符串（可能带 ``[]`` / ``()`` 包裹）。
-
-    Returns:
-        去空白后的字符串列表。
-    """
+    """按中英文分隔符拆分列表型元信息，去掉 `[]` / `()` 包裹"""
     if not value:
         return []
     return [v.strip() for v in re.split(r"[,，、;；]+", value.strip().strip("[]()")) if v.strip()]
 
 
 def _heading_path(stack: List[Tuple[int, str]]) -> str:
-    """把标题栈拼成路径字符串。
-
-    Returns:
-        ``章 > 节 > 小节`` 形式；空栈返回空串。
-    """
+    """把标题栈拼成 `章 > 节 > 小节` 路径，空栈返回空串"""
     return " > ".join(h for _, h in stack if h)
 
 
 def _parse_docx(raw: bytes, filename: str, stem: str) -> ParsedDocument:
-    """解析 Word（.docx）：按段落样式还原标题层级，表格转成文本。
-
-    Args:
-        stem: 默认 doc_id。
-
-    Returns:
-        解析结果。
-
-    Raises:
-        DocParseError: 缺少 python-docx 依赖或文件损坏（常见于把 .doc 改名成 .docx）。
-    """
+    """解析 Word（.docx）：按段落样式还原标题层级，表格转成「表头：值」句子"""
     import io
 
     try:
@@ -396,7 +296,7 @@ def _parse_docx(raw: bytes, filename: str, stem: str) -> ParsedDocument:
     buffer: List[str] = []
 
     def flush() -> None:
-        """把缓冲区内容作为一个小节落盘。"""
+        """把缓冲区内容作为一个小节落盘"""
         content = "\n".join(buffer).strip()
         buffer.clear()
         if content:
@@ -434,8 +334,7 @@ def _parse_docx(raw: bytes, filename: str, stem: str) -> ParsedDocument:
         header = rows[0]
         lines = []
         for row in rows[1:]:
-            # 把每行转成「表头：值；表头：值」的句子：向量化与关键词检索都只认连续文本，
-            # 保留原始表格结构反而会让内容变成一堆竖线。
+            # 每行转成「表头：值」句子：向量化与关键词检索只认连续文本，保留竖线结构没有意义。
             pairs = [f"{h}：{v}" for h, v in zip(header, row) if v]
             if pairs:
                 lines.append("；".join(pairs))
@@ -447,17 +346,7 @@ def _parse_docx(raw: bytes, filename: str, stem: str) -> ParsedDocument:
 
 
 def _parse_pdf(raw: bytes, filename: str, stem: str) -> ParsedDocument:
-    """解析 PDF：逐页抽取文本，页码作为小节路径。
-
-    Args:
-        stem: 默认 doc_id。
-
-    Returns:
-        解析结果。
-
-    Raises:
-        DocParseError: 缺少 PyMuPDF 依赖或文件损坏。
-    """
+    """解析 PDF：逐页抽取文本，页码作为小节路径"""
     try:
         import fitz
     except ImportError as exc:
@@ -490,17 +379,7 @@ def _parse_pdf(raw: bytes, filename: str, stem: str) -> ParsedDocument:
 
 
 def _parse_legacy_doc(raw: bytes, filename: str, stem: str) -> ParsedDocument:
-    """解析旧版 Word（.doc，二进制格式）。
-
-    Args:
-        stem: 默认 doc_id。
-
-    Returns:
-        解析结果（整篇作为「正文」一个小节）。
-
-    Raises:
-        DocParseError: 系统未安装 antiword / catdoc，或抽取失败 / 超时。
-    """
+    """解析旧版 Word（.doc 二进制格式），整篇作为「正文」一个小节"""
     # .doc 是二进制复合文档，Python 侧没有可靠的纯 Python 解析器，只能借外部命令。
     tool = shutil.which("antiword") or shutil.which("catdoc")
     if not tool:
@@ -533,10 +412,7 @@ def _parse_legacy_doc(raw: bytes, filename: str, stem: str) -> ParsedDocument:
 
 
 class _TempFile:
-    """把内存字节落到临时文件，供只接受路径的外部命令使用。
-
-    退出时删除临时文件；删除失败（如被外部进程占用）只忽略，不抛异常。
-    """
+    """把内存字节落到临时文件，供只接受路径的外部命令使用；退出时删除，删除失败忽略。"""
 
     def __init__(self, data: bytes, suffix: str = "") -> None:
         self._data = data
@@ -544,14 +420,7 @@ class _TempFile:
         self._path: Optional[Path] = None
 
     def __enter__(self) -> Path:
-        """写出临时文件。
-
-        Returns:
-            临时文件路径。
-
-        Raises:
-            OSError: 磁盘不可写时抛出。
-        """
+        """写出临时文件并返回路径"""
         from tempfile import NamedTemporaryFile
 
         # delete=False：Windows 下无法在文件仍被打开时交给别的进程读取。
@@ -562,8 +431,7 @@ class _TempFile:
         return self._path
 
     def __exit__(self, *exc) -> None:
-        """删除临时文件（失败忽略）。
-        """
+        """删除临时文件，删除失败忽略"""
         if self._path is not None:
             try:
                 self._path.unlink()
@@ -572,11 +440,9 @@ class _TempFile:
 
 
 def _decode(raw: bytes) -> str:
-    """按常见编码依次尝试解码。
+    """按 utf-8-sig / utf-8 / gb18030 依次尝试解码，全部失败时用 utf-8 + replace 兜底，保证不抛异常。
 
-    Returns:
-        解码后的文本；全部失败时用 utf-8 + replace 兜底，保证不抛异常（宁可乱码也不中断导入）。
-        先试 utf-8-sig 是为了吃掉 BOM，否则首个标题会带不可见字符而匹配不上。
+    先试 utf-8-sig 是为了吃掉 BOM，否则首个标题会带不可见字符而匹配不上。
     """
     for encoding in ("utf-8-sig", "utf-8", "gb18030"):
         try:
@@ -587,10 +453,6 @@ def _decode(raw: bytes) -> str:
 
 
 def _safe_doc_id(stem: str) -> str:
-    """把文件名转成安全的 doc_id。
-
-    Returns:
-        仅保留字母数字、下划线与中文的 ID；清洗后为空时返回 ``doc``（保证 doc_id 非空）。
-    """
+    """把文件名转成安全的 doc_id：仅保留字母数字、下划线与中文，清洗后为空时返回 `doc`"""
     cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", "_", stem.strip()).strip("_")
     return cleaned or "doc"

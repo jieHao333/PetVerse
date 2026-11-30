@@ -1,10 +1,6 @@
-"""商品评论摘要编排图。
+"""商品评论摘要编排图：拉取商品全部评论 → LLM 归纳情感 / 一句话总结 / 优缺点 / 关键词 → 写入二级缓存，评论不足或失败时退回规则摘要。
 
-拉取某商品的全部评论 → 让 LLM 归纳情感倾向 / 一句话总结 / 优缺点 / 关键词 →
-结果写入二级缓存。评论数不足或 LLM 失败时退回规则摘要。
-
-设计取舍：「优点 / 缺点必须来自真实评论」是硬要求，因此提示词禁止编造，
-且 ``count`` 由服务端按有效评论数回填，不采信模型的计数。
+设计取舍：优缺点必须来自真实评论，提示词禁止编造，`count` 由服务端按有效评论数回填。
 """
 
 import logging
@@ -35,14 +31,7 @@ class ReviewState(TypedDict, total=False):
 
 
 async def fetch_reviews(state: ReviewState) -> Dict[str, Any]:
-    """拉取评论节点。
-
-    Args:
-        state: 图状态（读 ``product_id``）。
-
-    Returns:
-        ``{"reviews": [...]}``；拉取失败时为空列表。
-    """
+    """拉取商品评论，失败时返回空列表"""
     product_id = state.get("product_id", 0)
     # 取 50 条而摘要只用前 40 条：留一点余量，让「无内容评论」被过滤后仍有足够样本。
     reviews = await biz.get_product_reviews(product_id, limit=50)
@@ -50,11 +39,7 @@ async def fetch_reviews(state: ReviewState) -> Dict[str, Any]:
 
 
 def _review_lines(reviews: List[Dict[str, Any]]) -> List[str]:
-    """把评论整理成给模型的列表文本。
-
-    Returns:
-        形如 ``[5星] 评论内容`` 的行列表（已压平换行、截断长度）。
-    """
+    """把评论整理成「[N星] 内容」行列表，压平换行并截断长度"""
     lines = []
     for r in reviews[:_MAX_REVIEWS]:
         # 换行会破坏「一行一条」的结构，压成空格；纯空白评论直接跳过。
@@ -67,14 +52,7 @@ def _review_lines(reviews: List[Dict[str, Any]]) -> List[str]:
 
 
 async def summarize(state: ReviewState) -> Dict[str, Any]:
-    """摘要节点：LLM 归纳，失败降级为规则摘要。
-
-    Args:
-        state: 图状态（读 ``reviews``）。
-
-    Returns:
-        ``{"summary": {...}}``，字段与 ``ReviewSummary`` 对齐；无有效评论时返回中性占位。
-    """
+    """摘要节点：LLM 归纳，失败降级为规则摘要；无有效评论时返回中性占位"""
     reviews = state.get("reviews") or []
     valid = [r for r in reviews if (r.get("content") or "").strip()]
     if not valid:
@@ -108,11 +86,7 @@ async def summarize(state: ReviewState) -> Dict[str, Any]:
 async def persist_cache(state: ReviewState) -> Dict[str, Any]:
     """缓存节点：只缓存「有评论」的摘要。
 
-    空摘要（无评论）不缓存：用户看到「暂无评论」后可能过一会儿再来，
-    若缓存命中就会一直看到旧结论。
-
-    Returns:
-        空字典（该节点不修改状态）。
+    空摘要不缓存：用户看到「暂无评论」后过一会儿再来，不该一直命中旧结论。
     """
     product_id = state.get("product_id", 0)
     summary = state.get("summary") or {}
@@ -123,11 +97,7 @@ async def persist_cache(state: ReviewState) -> Dict[str, Any]:
 
 
 def _rule_summary(reviews: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """基于评分与情感词的规则摘要（LLM 不可用时的兜底）。
-
-    Returns:
-        与 ``ReviewSummary`` 同构的字典。
-    """
+    """基于评分与情感词的规则摘要（LLM 不可用时的兜底），与 `ReviewSummary` 同构"""
     ratings = [r.get("rating") for r in reviews if isinstance(r.get("rating"), (int, float))]
     avg = sum(ratings) / len(ratings) if ratings else 0
     # 阈值与电商常用五档评分对齐：4 分以上算正面，3 分以下算负面，中间为中性。
@@ -150,38 +120,25 @@ def _rule_summary(reviews: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-# 规则摘要用的情感词典：只需覆盖常见短评措辞，宁可漏判也不要误判
-# （误判会让「优点」里出现差评原句，比留空更糟糕）。
+# 情感词典只需覆盖常见短评措辞：宁可漏判也不要误判，误判会让「优点」里出现差评原句。
 _POS_WORDS = ["好", "不错", "满意", "喜欢", "推荐", "值得", "快", "香", "可爱", "划算"]
 _NEG_WORDS = ["差", "不好", "失望", "退", "贵", "慢", "破", "问题", "异味", "一般"]
 
 
 def _is_positive(text: str) -> bool:
-    """判断评论是否含正面情感词。
-
-    Returns:
-        True 表示命中任一正面词。
-    """
+    """判断评论是否命中任一正面情感词"""
     return any(w in text for w in _POS_WORDS)
 
 
 def _is_negative(text: str) -> bool:
-    """判断评论是否含负面情感词。
-
-    Returns:
-        True 表示命中任一负面词。
-    """
+    """判断评论是否命中任一负面情感词"""
     return any(w in text for w in _NEG_WORDS)
 
 
 def _keywords(contents: List[str]) -> List[str]:
-    """用 n-gram 频次提取关键词（无分词器依赖的简化方案）。
+    """用 2~4 字 n-gram 频次提取关键词（无分词器依赖），返回频次最高的 6 个词。
 
-    只统计 2~4 字的非 ASCII 片段：中文短评的关键词多是双字词或三字短语，
-    而 ASCII 片段（型号、英文品牌）用 n-gram 会切出大量无意义碎片。
-
-    Returns:
-        频次最高的 6 个候选词（可能包含重叠子串，仅作展示用）。
+    只统计非 ASCII 片段：中文短评关键词多是双字词，英文型号用 n-gram 只会切出碎片。
     """
     from collections import Counter
     counter: Counter = Counter()
@@ -201,11 +158,7 @@ _graph = None
 
 
 def get_review_graph():
-    """取得（首次调用时编译）评论摘要图。
-
-    Returns:
-        已编译的图（无状态，不需要 checkpointer）。
-    """
+    """取得评论摘要图，首次调用时编译（无状态，无需 checkpointer）"""
     global _graph
     if _graph is not None:
         return _graph
@@ -222,14 +175,7 @@ def get_review_graph():
 
 
 async def summarize_product(product_id: int, use_cache: bool = True) -> Dict[str, Any]:
-    """生成商品评论摘要。
-
-    Returns:
-        摘要字典；无评论时 ``count`` 为 0。
-
-    Raises:
-        Exception: 图执行异常向上抛，由路由层转成统一错误报文。
-    """
+    """生成商品评论摘要，无评论时 `count` 为 0；图执行异常向上抛给路由层"""
     cache_key = f"ai:review:summary:{product_id}"
     if use_cache:
         cached = await cache.get_cached(cache_key)

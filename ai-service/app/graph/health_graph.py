@@ -1,10 +1,6 @@
-"""宠物健康评估编排图。
+"""宠物健康评估编排图：整理宠物档案 → LLM 产出结构化报告（评分 / 风险 / 建议 / 计划 / 提醒）→ 写入 `pet_health_report`，LLM 不可用时降级规则评估。
 
-把宠物档案整理成评估输入 → 由 LLM 产出结构化报告（评分 / 风险 / 建议 / 计划 / 提醒）
-→ 写入 ``pet_health_report`` 供历史回看。LLM 不可用或 mock 模式下走规则评估。
-
-合规约束：评估只能「基于用户填写的信息」，不做医疗诊断；报告固定带免责声明。
-这条约束同时体现在提示词和 ``PetHealthReport`` 的默认值里。
+合规约束：只基于用户填写的信息评估，不做医疗诊断，报告固定带免责声明。
 """
 
 import logging
@@ -44,13 +40,9 @@ class HealthState(TypedDict, total=False):
 
 
 def _profile_lines(pet: Dict[str, Any]) -> tuple[List[str], List[str]]:
-    """把宠物档案整理成「标签：值」行，并收集缺失项。
+    """把宠物档案整理成「标签：值」行并收集缺失字段，返回行列表与缺失标签列表。
 
-    缺失项不是可有可无的信息：它们既是规则评估的扣分依据，也会写进建议里
-    「请补全档案」，让用户知道评估为何偏保守。
-
-    Returns:
-        ``(行列表, 缺失字段标签列表)``。
+    缺失项既是规则评估的扣分依据，也会写进「请补全档案」建议。
     """
     lines: List[str] = []
     missing: List[str] = []
@@ -87,14 +79,7 @@ def _profile_lines(pet: Dict[str, Any]) -> tuple[List[str], List[str]]:
 
 
 async def load_profile(state: HealthState) -> Dict[str, Any]:
-    """档案整理节点：宠物档案 + 数据中台用户养护画像，丰富评估上下文。
-
-    Args:
-        state: 图状态（读 ``pet`` / ``user_id``）。
-
-    Returns:
-        ``{"profile_text": str, "missing": [...]}``。
-    """
+    """档案整理节点：宠物档案 + 数据中台用户养护画像，返回 `profile_text` 与 `missing`"""
     pet = state.get("pet") or {}
     lines, missing = _profile_lines(pet)
     # 数据中台沉淀的用户养护画像作为补充上下文（取不到时静默跳过，不影响评估）
@@ -115,14 +100,7 @@ async def load_profile(state: HealthState) -> Dict[str, Any]:
 
 
 async def analyze(state: HealthState) -> Dict[str, Any]:
-    """评估节点：LLM 结构化生成，失败降级为规则评估。
-
-    Args:
-        state: 图状态（读 ``profile_text``）。
-
-    Returns:
-        ``{"report": {...}}``，与 ``PetHealthReport`` 同构。
-    """
+    """评估节点：LLM 结构化生成报告，失败或 mock 模式下降级为规则评估"""
     if settings.is_mock:
         return {"report": _rule_report(state)}
 
@@ -144,14 +122,7 @@ async def analyze(state: HealthState) -> Dict[str, Any]:
 
 
 async def persist(state: HealthState) -> Dict[str, Any]:
-    """落库节点：把报告写入历史表。
-
-    Args:
-        state: 图状态（读 ``user_id`` / ``pet_id`` / ``report``）。
-
-    Returns:
-        空字典（该节点不修改状态）。
-    """
+    """落库节点：把报告写入 `pet_health_report` 历史表"""
     report = state.get("report") or {}
     await pg_store.save_health_report(
         state.get("user_id", 0), state.get("pet_id", 0),
@@ -160,16 +131,9 @@ async def persist(state: HealthState) -> Dict[str, Any]:
 
 
 def _rule_report(state: HealthState) -> Dict[str, Any]:
-    """规则版健康评估（mock / LLM 失败时使用）。
+    """规则版健康评估（mock 或 LLM 失败时使用）：满分 90 起扣，档案缺失最多扣 20，病史等项固定扣分。
 
-    打分逻辑：满分 90 起扣，档案缺失按项扣分（最多 20），病史 / 特殊时期 / 疫苗 / 驱虫
-    各扣固定分。设计上偏保守——宁可低分提醒用户补全信息，也不要给出虚高的「优秀」。
-
-    Args:
-        state: 图状态（读 ``pet`` / ``missing``）。
-
-    Returns:
-        ``PetHealthReport`` 的字典形式。
+    打分刻意保守：宁可低分提醒用户补全信息，也不给出虚高的「优秀」。
     """
     pet = state.get("pet") or {}
     health = pet.get("health") or {}
@@ -182,8 +146,7 @@ def _rule_report(state: HealthState) -> Dict[str, Any]:
     risks: List[str] = []
     suggestions: List[str] = []
 
-    # 缺失项每项 -3，最多 -20：缺得再多也不该把分数压到不及格区间，
-    # 那会让「信息没填」被误读为「宠物有病」。
+    # 缺失项每项 -3 且最多扣 20：避免把「信息没填」误读为「宠物有病」。
     score -= min(20, len(missing) * 3)
     if missing:
         suggestions.append("建议补全宠物档案（" + "、".join(missing[:6]) + "），以便获得更准确的评估")
@@ -237,11 +200,7 @@ _graph = None
 
 
 def get_health_graph():
-    """取得（首次调用时编译）健康评估图。
-
-    Returns:
-        已编译的图（单轮无状态，不需要 checkpointer）。
-    """
+    """取得健康评估图，首次调用时编译（单轮无状态，无需 checkpointer）"""
     global _graph
     if _graph is not None:
         return _graph
@@ -258,17 +217,7 @@ def get_health_graph():
 
 
 async def assess(user_id: int, pet: Dict[str, Any]) -> Dict[str, Any]:
-    """对一只宠物做健康评估。
-
-    Args:
-        pet: 宠物档案（含 ``health``）。
-
-    Returns:
-        评估报告字典；即使落库失败也会正常返回。
-
-    Raises:
-        Exception: 图执行异常向上抛，由路由层转成统一错误报文。
-    """
+    """对一只宠物做健康评估，返回报告字典；落库失败也会正常返回"""
     pet_id = pet.get("id") or 0
     # 宠物 ID 可能来自前端（字符串 / 空值），非法时按 0 处理，不能让类型错误阻断评估。
     try:

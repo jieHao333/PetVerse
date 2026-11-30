@@ -1,7 +1,6 @@
-"""全局配置中心：pydantic-settings 装载环境变量与 .env，并把旧版 ``DEEPSEEK_*`` 回落到 ``LLM_*``。
+"""全局配置中心，用 pydantic-settings 装载环境变量与 .env，并把旧版 `DEEPSEEK_*` 回落到 `LLM_*`。
 
-``is_mock`` / ``embedding_enabled`` 等属性读时求值，不要在 import 阶段缓存成模块常量，
-否则测试里改 ``settings`` 不会生效。
+`is_mock` / `embedding_enabled` 等属性读时求值，不要在 import 阶段缓存成模块常量，否则测试里改 `settings` 不生效。
 """
 
 from pathlib import Path
@@ -10,22 +9,21 @@ from typing import Literal
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# ai-service 包根目录，.env 与语料目录都以它为基准，保证从任意工作目录启动都能找到同一份配置。
+# 包根目录，`.env` 与语料目录均以此为基准，保证任意工作目录启动都能找到同一份配置。
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
     """ai-service 的全部运行参数，字段名即环境变量名（大小写不敏感）。
 
-    未配置的字段走默认值，因此没有 .env 也能启动（进入 mock 模式）。
+    未配置的字段走默认值，没有 `.env` 也能启动（进入 mock 模式）。
     """
 
-    # ── 服务自身与注册中心 ────────────────────────────────────────────────
+    # 服务自身与注册中心
     AI_SERVICE_NAME: str = "ai-service"
-    # uvicorn 监听地址：默认只听回环；服务器 / 多实例部署改成 0.0.0.0。
+    # uvicorn 监听地址：默认只听回环，服务器 / 多实例部署改成 0.0.0.0。
     AI_SERVICE_HOST: str = "127.0.0.1"
-    # 注册进 Nacos 的 IP，须是消费方能连上的地址，与监听地址是两回事；留空则自动挑选（见 nacos_client）。
-    # 不要写死 127.0.0.1：多机部署会挤在同一 (ip, port) 上互相覆盖，消费方也只会连到自己。
+    # 注册进 Nacos 的 IP，须是消费方能连上的地址，与监听地址是两回事；留空自动探测，写死 127.0.0.1 会让多机部署互相覆盖。
     AI_SERVICE_IP: str = ""
     AI_SERVICE_PORT: int = 8086
     NACOS_SERVER_ADDR: str = "localhost:8848"
@@ -33,34 +31,32 @@ class Settings(BaseSettings):
     # 空字符串表示 public 命名空间，需与 Java 服务一致。
     NACOS_NAMESPACE: str = ""
 
-    # ── 对话模型（OpenAI 兼容协议） ───────────────────────────────────────
-    # 这一组是「兜底配置」：管理员在「AI 扩展 → 模型」页配置并启用模型后，
-    # 运行时以数据库里的选择为准（见 app.model_registry）；未配置时回落到这里。
+    # 对话模型（OpenAI 兼容协议）
+    # 兜底配置：管理页启用模型后运行时以数据库选择为准（见 `app.model_registry`），未启用时回落到这里。
     LLM_API_KEY: str = ""
     LLM_BASE_URL: str = ""
     LLM_MODEL: str = ""
-    # 兼容旧配置：LLM_* 留空时由 _fallback_to_deepseek 回落到这三个值。
+    # 兼容旧配置：`LLM_*` 留空时由 `_fallback_to_deepseek` 回落到这三个值。
     DEEPSEEK_API_KEY: str = ""
     DEEPSEEK_BASE_URL: str = "https://api.deepseek.com/v1"
     DEEPSEEK_MODEL: str = "deepseek-chat"
 
-    # ── Embedding（RAG 必备） ─────────────────────────────────────────────
+    # Embedding（RAG 必备）
     EMBEDDING_API_KEY: str = ""
     EMBEDDING_BASE_URL: str = ""
     EMBEDDING_MODEL: str = "text-embedding-v3"
     # 必须与 kb_chunk.embedding 的向量维度一致，store 初始化时会校验。
     EMBEDDING_DIM: int = 1024
 
-    # ── 多模态附件（当前只支持图片） ──────────────────────────────────────
+    # 多模态附件（当前只支持图片）
     CHAT_MAX_ATTACHMENTS: int = 4
     MEDIA_MAX_IMAGE_MB: int = 10
-    # 视觉模型兜底配置：当前模型自带视觉能力时不会用到；
-    # 老部署里配过的继续有效（Key / 地址留空时由 model_validator 复用 LLM_*）。
+    # 视觉模型兜底配置：当前模型自带视觉能力时不会用到；Key / 地址留空时复用 `LLM_*`。
     LLM_VISION_MODEL: str = ""
     LLM_VISION_API_KEY: str = ""
     LLM_VISION_BASE_URL: str = ""
 
-    # ── 附件存储（阿里云 OSS） ────────────────────────────────────────────
+    # 附件存储（阿里云 OSS）
     OSS_ENDPOINT: str = ""
     OSS_ACCESS_KEY_ID: str = ""
     OSS_ACCESS_KEY_SECRET: str = ""
@@ -71,13 +67,13 @@ class Settings(BaseSettings):
     # 置 true 时不调用真实模型，便于无 Key 环境演示与联调。
     MOCK_CHAT: bool = False
 
-    # ── Redis（热缓存 + 并发计数，AI 模块统一用 db=1） ────────────────────
+    # Redis（热缓存 + 并发计数，AI 模块统一用 db=1）
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: str = ""
     REDIS_DB: int = 1
 
-    # ── PostgreSQL + pgvector（会话 / 记忆 / 向量 / 缓存温层） ─────────────
+    # PostgreSQL + pgvector（会话 / 记忆 / 向量 / 缓存温层）
     PG_HOST: str = "localhost"
     PG_PORT: int = 5432
     PG_USER: str = "postgres"
@@ -88,7 +84,7 @@ class Settings(BaseSettings):
     # 启动时自动创建 LangGraph 官方 checkpoint/store 表（幂等）；关闭后仍会在首次使用时惰性建表。
     PG_AUTO_CREATE_TABLES: bool = True
 
-    # ── RAG 检索参数（调参说明见 README「配置说明」） ─────────────────────
+    # RAG 检索参数（调参说明见 README「配置说明」）
     RAG_ENABLED: bool = True
     RAG_TOP_K: int = 5
     RAG_RECALL_K: int = 20
@@ -105,7 +101,7 @@ class Settings(BaseSettings):
     RAG_QUERY_REWRITE: bool = True
     RAG_REWRITE_MIN_CHARS: int = 12
 
-    # ── 知识库导入与切分 ──────────────────────────────────────────────────
+    # 知识库导入与切分
     # 留空回落到 app/knowledge（见 knowledge_dir）。
     KNOWLEDGE_DIR: str = ""
     # 切分三档：目标长度 / 合并下限（过短小节并入上一节）/ 硬上限（超长句强制截断）。
@@ -121,9 +117,8 @@ class Settings(BaseSettings):
     # Skill 技能包根目录（每个技能一个 <name>/SKILL.md 包），留空回落到包内 skills/。
     SKILLS_DIR: str = ""
 
-    # ── 下游业务服务发现（ai-service 直连实例，注入内部 X-User-Id） ───────
-    # 服务间令牌：随下游调用以 X-Internal-Token 发送，业务侧校验通过才信任 X-User-Id。
-    # 必须与单体版 auth.internal-token 一致；留空则退回「按来源 IP 信任」，跨主机部署必然失效。
+    # 下游业务服务发现（ai-service 直连实例，注入内部 X-User-Id）
+    # 服务间令牌，随下游调用以 X-Internal-Token 发送；必须与单体版 auth.internal-token 一致，留空退回按来源 IP 信任。
     INTERNAL_TOKEN: str = ""
     # microservice：按下列服务名分别发现；monolith：统一路由到 MONOLITH_SERVICE_NAME。
     SERVICE_DEPLOY_MODE: Literal["microservice", "monolith"] = "microservice"
@@ -139,35 +134,27 @@ class Settings(BaseSettings):
     SERVICE_DISCOVERY_CACHE_TTL: float = 10.0
     HTTP_TIMEOUT: float = 8.0
 
-    # ── 结果缓存 TTL（秒） ────────────────────────────────────────────────
+    # 结果缓存 TTL（秒）
     REVIEW_SUMMARY_TTL: int = 21600
     RECOMMEND_CACHE_TTL: int = 300
 
     # 送入 LLM 的历史消息条数（从 checkpoint 记忆里裁剪最近 N 条）。
     HISTORY_MAX_MESSAGES: int = 40
 
-    # ── 长期记忆 ──────────────────────────────────────────────────────────
+    # 长期记忆
     MEMORY_ENABLED: bool = True
     # 单轮注入 Prompt 的记忆条数上限，也是召回上限。
     MEMORY_MAX_ITEMS: int = 20
 
-    # ── 自主 Agent（AgentLoop） ────────────────────────────────────────────
-    # 单轮对话内「模型 → 工具」的最大循环次数，超限后强制无工具作答，
-    # 防止反复查同一件事把成本与延迟拉爆；3 轮够覆盖「先查档案再查订单」这类组合问题。
+    # 自主 Agent（AgentLoop）
+    # 单轮对话内「模型 → 工具」的最大循环次数，超限强制无工具作答，防止成本与延迟失控。
     AGENT_MAX_STEPS: int = 3
-    # 启用的工具分组（逗号分隔），未知分组忽略。关掉某组等价于让模型「看不见」这些工具，
-    # 比在提示词里劝它别调用可靠。
-    # 只读：knowledge / skill / pet / shop / community / profile
-    # 写操作：cart 加购 · interaction 点赞 · pet_edit 档案维护（可撤销）
-    #         publish 发布动态（默认开启，每次走人工审批）
-    #         content 评论（默认关闭，公开发布且暂无审批）
-    # 下单与支付不是可配置分组：交易闭环不开放给模型，AI 的电商能力止于加购。
+    # 启用的工具分组（逗号分隔），未知分组忽略；关掉某组等价于让模型看不见这些工具，下单与支付则永不开放。
     AGENT_TOOL_GROUPS: str = "knowledge,skill,pet,shop,cart,community,interaction,pet_edit,publish,profile"
-    # 需人工审批（Human-in-the-loop）的工具，逗号分隔。命中时图在工具执行前挂起，
-    # 前端弹卡片、用户确认后从 checkpoint 继续；无 checkpointer 时直接拒绝执行。
+    # 需人工审批的工具（逗号分隔）：命中时图在工具执行前挂起，用户确认后从 checkpoint 继续；无 checkpointer 时直接拒绝。
     AGENT_APPROVAL_TOOLS: str = "publish_post"
 
-    # ── AI 扩展（管理员在后台配置的 MCP 服务与 Skill 技能） ────────────────
+    # AI 扩展（管理员在后台配置的 MCP 服务与 Skill 技能）
     # MCP 总开关：false 时即使库里有启用中的服务也不装配远程工具（Skill 不受影响）。
     AGENT_MCP_ENABLED: bool = True
     # 单个 MCP 服务的连接 / 列工具超时（秒）：不可达的服务只拖累装配，不拖死对话。
@@ -175,9 +162,8 @@ class Settings(BaseSettings):
     # 扩展配置的进程内缓存 TTL（秒）：管理接口写入会显式失效，TTL 兜底多 worker 部署。
     MCP_CACHE_TTL: int = 60
 
-    # ── 生成参数 ──────────────────────────────────────────────────────────
-    # 单次生成的最大输出（token），不是上下文窗口；128K = 128 * 1024。
-    # 模型行上填了「最大输出」时以模型行为准，这里只是兜底默认值。
+    # 生成参数
+    # 单次生成的最大输出（token，非上下文窗口）；模型行填了「最大输出」时以模型行为准。
     LLM_MAX_TOKENS: int = 131072
     LLM_TEMPERATURE: float = 0.8
 
@@ -191,7 +177,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _fallback_to_deepseek(self) -> "Settings":
-        """把旧版 ``DEEPSEEK_*`` 回落到 ``LLM_*``，让只配了旧变量的部署升级后仍可用。"""
+        """把旧版 `DEEPSEEK_*` 回落到 `LLM_*`，让只配了旧变量的部署升级后仍可用"""
         if not self.LLM_API_KEY:
             self.LLM_API_KEY = self.DEEPSEEK_API_KEY
         if not self.LLM_BASE_URL:
@@ -207,11 +193,9 @@ class Settings(BaseSettings):
 
     @property
     def is_mock(self) -> bool:
-        """是否模拟模式：没有任何可用的模型凭证时也算 mock，让无 Key 环境仍能跑通全链路。
+        """是否模拟模式：MOCK_CHAT 开启或没有任何可用模型凭证时为真，让无 Key 环境仍能跑通全链路。
 
-        凭证来源不止 ``LLM_API_KEY``——管理员可以在「AI 扩展 → 模型」页配置模型，
-        因此这里委托 ``model_registry`` 判断（读进程内缓存，不产生数据库访问）。
-        局部导入是为了避开 config ↔ model_registry 的循环依赖。
+        凭证来源不止 `.env`，故委托 `model_registry` 读进程内缓存判断；局部导入避开循环依赖。
         """
         if self.MOCK_CHAT:
             return True
@@ -221,17 +205,17 @@ class Settings(BaseSettings):
 
     @property
     def llm_enabled(self) -> bool:
-        """是否接入真实对话模型（``is_mock`` 的反向语义）。"""
+        """是否接入真实对话模型（`is_mock` 的反向语义）"""
         return not self.is_mock
 
     @property
     def embedding_enabled(self) -> bool:
-        """Embedding 是否可用；Key 与模型名缺一不可（只配 Key 请求必然失败）。"""
+        """Embedding 是否可用；Key 与模型名缺一不可（只配 Key 请求必然失败）"""
         return bool(self.EMBEDDING_API_KEY.strip() and self.EMBEDDING_MODEL.strip())
 
     @property
     def vision_enabled(self) -> bool:
-        """多模态看图是否可用（当前模型带视觉能力，或 .env 单独配了视觉模型）。"""
+        """多模态看图是否可用（当前模型带视觉能力，或 .env 单独配了视觉模型）"""
         if self.is_mock:
             return False
         from app import model_registry
@@ -240,40 +224,40 @@ class Settings(BaseSettings):
 
     @property
     def oss_configured(self) -> bool:
-        """附件存储是否配置完整（四项缺一不可）。"""
+        """附件存储是否配置完整（四项缺一不可）"""
         return bool(self.OSS_ENDPOINT.strip() and self.OSS_ACCESS_KEY_ID.strip()
                     and self.OSS_ACCESS_KEY_SECRET.strip() and self.OSS_BUCKET_NAME.strip())
 
     @property
     def pg_dsn(self) -> str:
-        """psycopg 直连串（同步驱动 / 连接池使用）。"""
+        """psycopg 直连串（同步驱动 / 连接池使用）"""
         return (f"postgresql://{self.PG_USER}:{self.PG_PASSWORD}"
                 f"@{self.PG_HOST}:{self.PG_PORT}/{self.PG_DB}")
 
     @property
     def pg_conn_str(self) -> str:
-        """SQLAlchemy 风格连接串（仅评测脚本里的旧 PGVector 集合使用）。"""
+        """SQLAlchemy 风格连接串（仅评测脚本里的旧 PGVector 集合使用）"""
         return (f"postgresql+psycopg://{self.PG_USER}:{self.PG_PASSWORD}"
                 f"@{self.PG_HOST}:{self.PG_PORT}/{self.PG_DB}")
 
     @property
     def knowledge_dir(self) -> Path:
-        """仓库语料目录；未配置时取包内 ``app/knowledge``。"""
+        """仓库语料目录；未配置时取包内 `app/knowledge`"""
         raw = (self.KNOWLEDGE_DIR or "").strip()
         return Path(raw) if raw else BASE_DIR / "app" / "knowledge"
 
     @property
     def kb_storage_dir(self) -> Path:
-        """上传原文留存目录；未配置时取 ``data/kb``（与仓库语料分开，便于区分来源）。"""
+        """上传原文留存目录；未配置时取 `data/kb`（与仓库语料分开，便于区分来源）"""
         raw = (self.KB_STORAGE_DIR or "").strip()
         return Path(raw) if raw else BASE_DIR / "data" / "kb"
 
     @property
     def skills_dir(self) -> Path:
-        """Skill 技能包根目录；未配置时取包内 ``skills/``。"""
+        """Skill 技能包根目录；未配置时取包内 `skills/`"""
         raw = (self.SKILLS_DIR or "").strip()
         return Path(raw) if raw else BASE_DIR / "skills"
 
 
-# 进程级单例，所有模块统一 ``from app.config import settings``。
+# 进程级单例，所有模块统一 `from app.config import settings`。
 settings = Settings()

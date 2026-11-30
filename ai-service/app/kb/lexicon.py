@@ -1,10 +1,6 @@
-"""中文分词与进程内 BM25 索引。
+"""中文分词与进程内 BM25 索引：为知识库片段建内存倒排索引做关键词召回，按需惰性构建，并以 `kb_meta.version` 判断过期。
 
-为知识库片段建一份内存倒排索引，支持关键词（BM25）召回。索引按需惰性构建，
-并以 ``kb_meta.version`` 判断是否过期——数据一变就整份重建，避免增量维护的复杂度。
-
-为什么索引放在进程内：知识库规模在千级片段量级，全量构建只需毫秒级；改成数据库全文检索
-会引入额外的表与迁移成本，收益不明显。
+索引放在进程内的原因：千级片段全量构建只需毫秒级，改数据库全文检索则要新增表与迁移，收益不明显。
 """
 
 import logging
@@ -19,12 +15,10 @@ logger = logging.getLogger(__name__)
 _K1 = 1.5
 _B = 0.75
 
-# 查询词命中比例下限：长问句不该要求「所有词都命中」，否则几乎召回不到；
-# 取 20% 并向上取整，且至少命中 1 个词。
+# 查询词命中比例下限：长问句不该要求全部命中，取 20% 向上取整且至少命中 1 个词。
 _MIN_QUERY_TERM_HIT_RATIO = 0.2
 
-# 停用词表：中文虚词与常见疑问词。它们几乎出现在任何问句里，
-# 保留只会让所有片段都被「命中」，反而稀释了区分度。
+# 停用词表：中文虚词与常见疑问词几乎出现在任何问句里，保留只会稀释区分度。
 _STOPWORDS = {
     "的", "了", "是", "在", "和", "也", "就", "都", "要", "还", "会", "可以", "什么", "怎么",
     "如何", "为什么", "为啥", "哪", "哪些", "多久", "几次", "多少", "是不是", "能不能",
@@ -41,17 +35,10 @@ _index_version = -1
 
 
 class LexIndex:
-    """片段级 BM25 倒排索引。
-
-    ``postings[term][chunk_id] = 词频``，配合 ``doc_len`` 与平均长度即可计算 BM25 分数。
-    """
+    """片段级 BM25 倒排索引，`postings[term][chunk_id] = 词频`，配合 `doc_len` 与平均长度算分。"""
 
     def __init__(self, rows: Sequence[Tuple[int, str]]) -> None:
-        """构建索引。
-
-        Args:
-            rows: ``(chunk_id, tokens)`` 序列，``tokens`` 是空格分隔的词串。
-        """
+        """构建索引，`rows` 为 `(chunk_id, tokens)` 序列，`tokens` 是空格分隔的词串"""
         self.postings: Dict[str, Dict[int, int]] = {}
         self.doc_len: Dict[int, int] = {}
         self.ids: List[int] = []
@@ -69,14 +56,9 @@ class LexIndex:
         self.avg_len = (sum(self.doc_len.values()) / self.total) if self.total else 1.0
 
     def search(self, terms: Sequence[str], limit: int) -> List[Tuple[int, float, int]]:
-        """按 BM25 打分检索。
+        """按 BM25 打分检索，返回按分数降序的 `(chunk_id, 分数, 命中词数)` 列表。
 
-        Args:
-            terms: 查询词列表（通常来自 ``tokenize``）。
-
-        Returns:
-            ``(chunk_id, 分数, 命中词数)`` 列表，按分数降序。命中词数供上层做「双门槛」
-            判断——它比分数更直观，也不受索引规模影响。
+        命中词数供上层做双门槛判断，比分数更直观且不受索引规模影响。
         """
         if not self.total or not terms:
             return []
@@ -103,18 +85,13 @@ class LexIndex:
         ranked = [(cid, score, matched[cid]) for cid, score in scores.items()
                   if matched[cid] >= min_hits]
         ranked.sort(key=lambda x: x[1], reverse=True)
-        # TODO(待确认)：query_set 构造后仅在此处赋给占位变量、未参与任何计算，
-        # 疑为同义词扩展或去重逻辑的预留；行为保持不变，待人工确认后再决定清理用途。
+        # TODO(待确认)：`query_set` 构造后仅赋给占位变量、未参与任何计算，疑为同义词扩展或去重逻辑预留；行为保持不变，待人工确认。
         _ = query_set
         return ranked[:limit]
 
 
 def tokenize(text: str) -> List[str]:
-    """中文分词并过滤停用词 / 单字。
-
-    Returns:
-        词列表（已小写、去标点、去停用词、去单字）。
-    """
+    """中文分词并过滤停用词、标点与单字（数字除外），返回小写词列表"""
     jieba = _get_jieba()
     if jieba is None:
         return _fallback_tokenize(text)
@@ -133,16 +110,7 @@ def tokenize(text: str) -> List[str]:
 
 
 def index_terms(text: str, extra_terms: Sequence[str] = ()) -> str:
-    """生成片段的索引词串（写入 ``kb_chunk.tokens``）。
-
-    Args:
-        extra_terms: 额外词（文档标题 / 分类 / 标签 / 小节）。标签尤其重要：
-            「黑下巴」「猫痤疮」这类俗称往往只写在标签里，正文没有原词，
-            不补充进来就永远无法被关键词召回。
-
-    Returns:
-        空格分隔的词串。
-    """
+    """生成片段的索引词串（写入 `kb_chunk.tokens`），`extra_terms` 补充标签等正文外的词"""
     terms = tokenize(text)
     for extra in extra_terms or ():
         terms.extend(tokenize(str(extra)))
@@ -150,11 +118,7 @@ def index_terms(text: str, extra_terms: Sequence[str] = ()) -> str:
 
 
 def _get_jieba():
-    """惰性加载并初始化 jieba（只执行一次）。
-
-    Returns:
-        jieba 模块；未安装时返回 None（调用方退化为二元组切分）。
-    """
+    """惰性加载并初始化 jieba，只执行一次；未安装时返回 None（调用方退化为二元组切分）"""
     global _jieba
     if _jieba is None:
         try:
@@ -180,13 +144,7 @@ _jieba = None
 
 
 def _fallback_tokenize(text: str) -> List[str]:
-    """无 jieba 时的退化分词：中日韩文本按二元组切分。
-
-    二元组无法理解词边界，但能保证「猫癣」「耳螨」这类两字词仍可被命中。
-
-    Returns:
-        词列表。
-    """
+    """无 jieba 时的退化分词：中日韩文本按二元组切分，保证「猫癣」「耳螨」仍可命中"""
     cleaned = _PUNCT.sub(" ", (text or "").lower())
     out: List[str] = []
     for token in cleaned.split():
@@ -201,16 +159,7 @@ def _fallback_tokenize(text: str) -> List[str]:
 
 
 async def get_index():
-    """取得当前有效的 BM25 索引（版本不一致时重建）。
-
-    采用双重检查：先用版本号无锁判断，命中就返回；不确定时才进锁复查并重建。
-
-    Returns:
-        ``LexIndex`` 实例；无数据时是一个空索引（``total == 0``）。
-
-    Raises:
-        Exception: 读取片段数据失败时透传（由检索层转成 RagUnavailable）。
-    """
+    """取得当前有效的 BM25 索引，版本不一致时重建（双重检查，加锁避免并发各建一份）"""
     global _index, _index_version
     from app.kb import store
 
@@ -230,10 +179,7 @@ async def get_index():
 
 
 def invalidate() -> None:
-    """标记索引失效（下次 ``get_index`` 时重建）。
-
-    写操作后调用；不直接置空数据，而是把版本号设为 -1，使下一次调用必然重建。
-    """
+    """标记索引失效：置空索引并把版本号设为 -1，下次 `get_index` 必然重建"""
     global _index, _index_version
     _index = None
     _index_version = -1

@@ -1,7 +1,7 @@
 """个性化推荐接口。
 
-暴露 ``GET /ai/recommend/feed``，为首页推荐流与商城「猜你喜欢」提供内容列表。
-业务逻辑（画像聚合、候选召回、重排、缓存）在 ``app.graph.recommend_graph``。
+暴露 `GET /ai/recommend/feed`，为首页推荐流与商城「猜你喜欢」提供内容列表；
+业务逻辑（画像聚合、候选召回、重排、缓存）在 `app.graph.recommend_graph`。
 """
 
 import logging
@@ -27,14 +27,9 @@ async def recommend_feed(
     refresh: bool = Query(default=False, description="是否跳过缓存强制刷新"),
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """获取个性化推荐流。
+    """获取个性化推荐流；`scene` 取 `home`（商品 + 动态混排）或 `shop`（仅商品），`refresh` 为 True 时跳过缓存强制重算。
 
-    Args:
-        scene: 场景，``home`` 首页（商品 + 动态混排）/ ``shop`` 商城（仅商品）。
-        refresh: True 时跳过缓存强制重算（用户主动下拉刷新）。
-
-    Returns:
-        ``ok({"items": [...], "summary": "..."})``；未登录返回 401。
+    未登录返回 401。
     """
     if not x_user_id:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))

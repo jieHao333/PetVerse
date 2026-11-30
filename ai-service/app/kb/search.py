@@ -1,11 +1,6 @@
-"""混合检索：向量召回 + BM25 关键词召回 + 序值融合。
+"""混合检索：向量召回 + BM25 关键词召回 + 序值融合，再做物种过滤与双门槛筛选，产出可直接拼进 Prompt 的片段列表。
 
-把「语义相近」与「术语精确命中」两种召回能力组合起来，并做物种过滤与门槛筛选，
-最终产出可直接拼进 Prompt 的片段列表。
-
-为什么用「序值融合」而不是分数加权：余弦相似度在 0~1 之间且分布集中，BM25 分数是无上界的
-绝对值，直接相加会让 BM25 主导排序。改用「通道内排名归一化后加权」（即 RRF 的简化版），
-两个通道的量纲差异就被消掉了。
+用序值融合而非分数加权：余弦相似度在 0~1 且分布集中，BM25 分数无上界，直接相加会让 BM25 主导排序。
 """
 
 import asyncio
@@ -29,28 +24,14 @@ _MD_NOISE = re.compile(r"[*`#]+|\s+-\s+")
 class RagUnavailable(Exception):
     """知识检索不可用。
 
-    刻意不做静默降级：知识类提问若拿不到依据却照常作答，会产出「听起来很确定但无出处」的
-    内容，比明确报错更有害。调用方（``app.agent.tools.knowledge``）让它向上抛，由路由层
-    转成 error 帧。
+    刻意不做静默降级：拿不到依据却照常作答会产出「听起来很确定但无出处」的内容，比明确报错更有害。
     """
 
 async def retrieve(query: str, k: Optional[int] = None,
                    pet_species: Any = None, extra_terms: Sequence[str] = ()) -> List[dict]:
-    """混合检索主入口。
+    """混合检索主入口，返回按相关度降序的片段列表（含 content / snippet / score / rank），无命中时为空列表。
 
-    Args:
-        query: 检索问句（多轮追问应已由上游改写为自包含问句）。
-        k: 返回片段数；None 时取 ``RAG_TOP_K``。
-        pet_species: 目标物种（字符串或列表），用于过滤 / 降权不相关物种的片段。
-        extra_terms: 额外关键词（如宠物品种），参与关键词通道分词。
-
-    Returns:
-        片段列表（按相关度降序），每项含 chunk_id / doc_id / content / source / doc_title /
-        kind / section / category / species / snippet / score / matched / matched_by / rank。
-        无命中时返回空列表。
-
-    Raises:
-        RagUnavailable: 知识库为空，或 Embedding / 向量召回链路异常。
+    `pet_species` 用于过滤或降权不相关物种的片段，`extra_terms`（如宠物品种）参与关键词通道分词。
     """
     text = (query or "").strip()
     # 空查询直接返回，避免把空串送去向量化（多数服务商会直接报 400）。
@@ -63,8 +44,7 @@ async def retrieve(query: str, k: Optional[int] = None,
     dense = await _dense_channel(text, recall_k)
     lexical = await _lexical_channel(text, extra_terms, recall_k)
     if not dense and not lexical:
-        # 两条通道都空：需要区分「知识库没导入」与「确实没匹配到」——
-        # 前者是部署问题，必须报错提示跑导入脚本；后者正常返回空即可。
+        # 两条通道都空：知识库未导入要报错提示跑导入脚本，确实没匹配到则正常返回空。
         stats = await store.stats()
         if stats["chunks"] == 0:
             # 具体怎么补数据（跑导入脚本）只写日志：异常文本可能被模型复述给终端用户。
@@ -112,12 +92,7 @@ async def retrieve(query: str, k: Optional[int] = None,
 
 
 def format_context(results: List[dict]) -> str:
-    """把检索结果格式化成 Prompt 上下文。
-
-    Returns:
-        多条片段以空行分隔的文本，每条以 ``[序号] 来源：文档｜小节`` 开头——
-        序号是模型标注引用的唯一依据，格式不能随意改。
-    """
+    """把检索结果格式化成 Prompt 上下文，每条以 `[序号] 来源：文档｜小节` 开头（序号是模型标注引用的唯一依据）"""
     if not results:
         return ""
     lines = []
@@ -131,14 +106,7 @@ def format_context(results: List[dict]) -> str:
 
 
 async def _dense_channel(query: str, recall_k: int) -> List[dict]:
-    """向量召回通道。
-
-    Returns:
-        候选列表（``sim`` 为余弦相似度，``matched`` 恒为 0——该通道没有「命中词数」概念）。
-
-    Raises:
-        RagUnavailable: 向量化或向量检索失败。
-    """
+    """向量召回通道，候选的 `sim` 为余弦相似度、`matched` 恒为 0"""
     try:
         vector = await _embed_query(query)
         rows = await store.dense_search(vector, recall_k)
@@ -151,16 +119,9 @@ async def _dense_channel(query: str, recall_k: int) -> List[dict]:
 
 async def _lexical_channel(query: str, extra_terms: Sequence[str],
                            recall_k: int) -> List[dict]:
-    """BM25 关键词召回通道。
+    """BM25 关键词召回通道，`sim` 恒为 0，只用 `matched` 表达命中词数。
 
-    关键词通道的价值在精确术语：「黑下巴」「氯菊酯」「MDR1」这类词向量模型常常召回不准，
-    但字面命中非常可靠。
-
-    Args:
-        extra_terms: 附加词（品种等），一并分词参与检索。
-
-    Returns:
-        候选列表（``sim`` 恒为 0——该通道没有语义相似度，只用 ``matched`` 表达命中词数）。
+    精确术语（「黑下巴」「MDR1」）向量召回常常不准，字面命中更可靠。
     """
     index = await lexicon.get_index()
     if index is None or index.total == 0:
@@ -175,14 +136,7 @@ async def _lexical_channel(query: str, extra_terms: Sequence[str],
 
 
 async def _embed_query(query: str) -> List[float]:
-    """把查询语句向量化。
-
-    Returns:
-        查询向量。
-
-    Raises:
-        RagUnavailable: 未配置 Embedding、客户端初始化失败或调用失败。
-    """
+    """把查询语句向量化，未配置 Embedding 或调用失败时抛 `RagUnavailable`"""
     if not settings.embedding_enabled:
         # 配哪个变量属于部署细节，只进日志；异常文本对用户与模型都保持中性。
         logger.error("知识检索不可用：未配置 EMBEDDING_API_KEY / EMBEDDING_MODEL")
@@ -201,18 +155,7 @@ async def _embed_query(query: str) -> List[float]:
 
 
 def _fuse(dense: List[dict], lexical: List[dict]) -> List[dict]:
-    """融合两条通道的候选，并按双门槛过滤。
-
-    融合方式：把「通道内排名」线性映射为 0~1 的序值（第 1 名 1.0，第 n 名线性递减），
-    再按 ``RAG_FUSION_ALPHA`` 加权求和。这样两个量纲完全不同的分数变得可比。
-
-    Args:
-        dense: 向量通道候选（已按相似度降序）。
-        lexical: 关键词通道候选（已按 BM25 分数降序）。
-
-    Returns:
-        融合后的候选列表（按融合分降序），每项额外带 ``score``。
-    """
+    """融合两条通道的候选并按双门槛过滤：通道内排名线性映射为 0~1 序值，再按 `RAG_FUSION_ALPHA` 加权求和"""
     depth = max(1, settings.RAG_RECALL_K)
     fused: Dict[int, dict] = {}
     for rank, item in enumerate(dense, start=1):
@@ -225,8 +168,7 @@ def _fuse(dense: List[dict], lexical: List[dict]) -> List[dict]:
             entry = fused[item["chunk_id"]] = {"chunk_id": item["chunk_id"], "sim": 0.0,
                                                "matched": 0, "matched_by": "keyword",
                                                "d_norm": 0.0, "l_norm": 0.0}
-        # 同一片段被两条通道同时召回时，保留向量相似度并标记 matched_by=both，
-        # 融合分自然更高——这正是「双通道都认可」应有的效果。
+        # 同一片段被两条通道同时召回时标记 both，融合分自然更高，即「双通道都认可」。
         entry["l_norm"] = 1.0 - (rank - 1) / depth
         entry["matched"] = item["matched"]
         if entry["sim"] > 0:
@@ -238,8 +180,7 @@ def _fuse(dense: List[dict], lexical: List[dict]) -> List[dict]:
     for entry in fused.values():
         strong_vector = entry["sim"] >= settings.RAG_MIN_SIM
         strong_keyword = entry["matched"] >= settings.RAG_LEX_MIN_TERMS
-        # 双门槛取「或」：语义够近、或关键词命中够多，任一满足即可保留。
-        # 关键词门槛是精确术语的兜底——它们的向量相似度往往不高但确实正确。
+        # 双门槛取「或」：语义够近或关键词命中够多即可保留，关键词门槛是精确术语的兜底。
         if not (strong_vector or strong_keyword):
             continue
         entry["score"] = alpha * entry["d_norm"] + (1.0 - alpha) * entry["l_norm"]
@@ -251,15 +192,7 @@ def _fuse(dense: List[dict], lexical: List[dict]) -> List[dict]:
 
 
 def _apply_species(candidates: List[dict], target_species: List[str]) -> List[dict]:
-    """按物种做过滤或降权。
-
-    Args:
-        candidates: 融合后的候选（每项含 ``row``）。
-        target_species: 目标物种；为空时不做处理。
-
-    Returns:
-        处理后的候选（重新按分数降序）。
-    """
+    """按物种过滤或降权：不兼容片段在严格模式下丢弃，否则按 `RAG_SPECIES_PENALTY` 降权"""
     if not target_species:
         return candidates
     out: List[dict] = []
@@ -269,8 +202,7 @@ def _apply_species(candidates: List[dict], target_species: List[str]) -> List[di
             continue
         if settings.RAG_SPECIES_STRICT:
             continue
-        # 默认降权而非直接丢弃：通用护理类文档的 species 可能标得不全，
-        # 硬过滤会误杀有用的通用知识。
+        # 默认降权而非直接丢弃：通用护理类文档的 species 可能标得不全，硬过滤会误杀。
         adjusted = dict(item)
         adjusted["score"] = item["score"] * settings.RAG_SPECIES_PENALTY
         out.append(adjusted)
@@ -279,14 +211,9 @@ def _apply_species(candidates: List[dict], target_species: List[str]) -> List[di
 
 
 def _species_from_query(query: str) -> List[str]:
-    """从查询语句里识别物种。
-
-    Returns:
-        物种列表（仅「猫」「狗」）；未识别到时为空列表。
-    """
+    """从查询语句识别物种，仅覆盖猫狗（与语料标注口径一致），未识别到为空列表"""
     found: List[str] = []
     lowered = query.lower()
-    # 只覆盖猫狗：语料与 species 标注目前也只区分这两类（加「通用」「其他」）。
     if any(w in query for w in ("猫", "喵", "cat")) or "cat" in lowered:
         found.append("猫")
     if any(w in query for w in ("狗", "犬", "汪")) or "dog" in lowered:
@@ -295,15 +222,7 @@ def _species_from_query(query: str) -> List[str]:
 
 
 def snippet_of(content: str, limit: int = SNIPPET_CHARS) -> str:
-    """生成片段摘要（用于引用面板展示）。
-
-    Args:
-        content: 片段正文（首行是「文档｜分类｜小节」上下文前缀）。
-        limit: 摘要最大字符数。
-
-    Returns:
-        去掉 Markdown 噪声、空白压平后的摘要，超长时以省略号结尾。
-    """
+    """生成片段摘要（用于引用面板），去掉 Markdown 噪声并压平空白，超长以省略号结尾"""
     # 丢掉首行上下文前缀：引用面板已单独展示来源信息，重复显示会浪费空间。
     body = content.split("\n", 1)[1] if "\n" in content else content
     body = " ".join(_MD_NOISE.sub(" ", " ".join(body.split())).split())

@@ -1,8 +1,7 @@
 """宠物健康评估接口。
 
-暴露 ``POST /ai/health/assess``（生成评估报告）与 ``GET /ai/health/history``
-（查询历史报告）。评估逻辑在 ``app.graph.health_graph``，历史报告存在
-``pet_health_report`` 表（见 ``app.pg_store``）。
+暴露 `POST /ai/health/assess`（生成评估报告）与 `GET /ai/health/history`（查询历史报告）；
+评估逻辑在 `app.graph.health_graph`，历史报告存在 `pet_health_report` 表（见 `app.pg_store`）。
 """
 
 import logging
@@ -21,11 +20,7 @@ router = APIRouter(prefix="/ai")
 
 
 def _parse_user_id(x_user_id: Optional[str]) -> Optional[int]:
-    """解析网关注入的用户标识。
-
-    Returns:
-        正整数用户 ID；缺失或非法时返回 None。
-    """
+    """解析网关注入的用户标识，缺失或非法时返回 None。"""
     if not x_user_id:
         return None
     try:
@@ -40,15 +35,9 @@ async def assess_health(
     pet: PetInfo,
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """对一只宠物做健康评估。
+    """对一只宠物做健康评估，未登录返回 401、内部异常返回 500。
 
-    请求体直接就是宠物档案（而非 ``{"pet": {...}}`` 包装），与前端表单结构保持一致。
-
-    Args:
-        pet: 宠物档案，``health`` 字段承载体重 / 疫苗 / 病史等评估输入。
-
-    Returns:
-        ``ok(PetHealthReport)``；未登录返回 401，内部异常返回 500 通用提示。
+    请求体直接就是宠物档案（而非 `{"pet": {...}}` 包装），与前端表单结构保持一致。
     """
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
@@ -67,14 +56,7 @@ async def health_history(
     limit: int = Query(default=10, ge=1, le=50),
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """查询宠物的历史评估报告（最近在前）。
-
-    Args:
-        petId: 宠物 ID（必填）。
-
-    Returns:
-        ``ok({"reports": [...]})``；缺少 petId 返回 400。
-    """
+    """查询宠物的历史评估报告（最近在前），缺少 `petId` 时返回 400。"""
     user_id = _parse_user_id(x_user_id)
     if user_id is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))

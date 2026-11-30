@@ -51,8 +51,7 @@ class AdvertiseIpTest(unittest.TestCase):
                 nacos_client._resolve_advertise_ip("", 8086, "0.0.0.0"), "10.0.0.9")
 
     def test_configured_loopback_ignored_when_bound_publicly(self):
-        # 残留的 AI_SERVICE_IP=127.0.0.1 + 已改成 --host 0.0.0.0：回环自检必然通过，
-        # 若不主动忽略就会「一直注册 127.0.0.1 却看不到任何报错」
+        # 残留的 AI_SERVICE_IP=127.0.0.1 配 --host 0.0.0.0：回环自检必然通过，不主动忽略就会静默注册 127.0.0.1
         with patch.object(nacos_client, "_self_reachable", return_value=True), \
                 patch.object(nacos_client, "_detect_local_ip", return_value="10.0.0.9"):
             self.assertEqual(

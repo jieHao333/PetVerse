@@ -1,15 +1,7 @@
-"""管理员配置的扩展能力装配（MCP 工具 + Skill 技能）。
+"""管理员配置的扩展能力装配：MCP 远程工具并入工具列表，Skill 技能走渐进式披露。
 
-把后台「AI 扩展管理」里启用的 MCP 服务与 Skill 技能装配进对话 Agent——
-MCP 服务的远程工具经 ``langchain-mcp-adapters`` 转成 LangChain 工具并入工具列表；
-Skill 采用标准 Agent Skills 的**渐进式披露**：提示词只常驻技能元数据目录
-（name + description），模型判断相关时经 ``load_skill`` 工具按需取回正文。
-MCP 配置存 PostgreSQL（``app.ext_store``），Skill 是磁盘标准技能包（``app.skill_store``，
-``skills/<name>/SKILL.md``）；本模块做进程内缓存，管理接口写入后调 ``invalidate()``
-显式失效，多 worker 部署靠 TTL 兜底刷新。
-
-降级原则：扩展能力是增强项——依赖未安装、存储不可用、MCP 服务不可达或加载超时，
-都只让扩展能力缺席，内置工具与对话主链路不受影响。
+MCP 配置存 PostgreSQL、Skill 是磁盘技能包；提示词只常驻技能元数据（name + description），正文由 `load_skill` 按需取回。
+本模块做进程内缓存，写入后调 `invalidate()` 失效、多 worker 靠 TTL 兜底；依赖缺失或服务不可达只让扩展能力缺席。
 """
 
 import asyncio
@@ -36,25 +28,14 @@ _skills_lock = asyncio.Lock()
 
 
 def invalidate() -> None:
-    """清空扩展能力缓存（管理接口增删改 / 启停后调用，下一轮对话即生效）。
-    """
+    """清空扩展能力缓存，管理接口增删改 / 启停后调用，下一轮对话即生效。"""
     global _mcp_cache, _skills_cache
     _mcp_cache = None
     _skills_cache = None
 
 
 def _connection_for(server: dict) -> dict:
-    """把数据库里的服务配置转成 langchain-mcp-adapters 的连接参数。
-
-    Args:
-        server: ``ext_store`` 返回的服务配置字典。
-
-    Returns:
-        连接参数字典（transport / url / headers 或 command / args / env）。
-
-    Raises:
-        ValueError: 传输类型未知（脏数据，调用方按单服务失败处理）。
-    """
+    """把数据库里的服务配置转成 langchain-mcp-adapters 的连接参数，未知传输类型抛 `ValueError`。"""
     transport = server.get("transport") or "streamable_http"
     if transport in ("streamable_http", "sse"):
         return {
@@ -74,15 +55,7 @@ def _connection_for(server: dict) -> dict:
 
 
 async def _load_server_tools(server: dict) -> List[BaseTool]:
-    """连接单个 MCP 服务并列出其工具（每次工具调用会新建会话，列表可长期复用）。
-
-    Returns:
-        该服务暴露的 LangChain 工具列表。
-
-    Raises:
-        ImportError: 未安装 ``langchain-mcp-adapters``。
-        Exception: 连接失败 / 握手失败 / 超时（``asyncio.TimeoutError``）向上抛。
-    """
+    """连接单个 MCP 服务并列出其工具；连接 / 握手 / 超时失败向上抛，由调用方按单服务失败处理。"""
     from langchain_mcp_adapters.client import MultiServerMCPClient
 
     name = server.get("name") or f"mcp-{server.get('id', 0)}"
@@ -93,11 +66,7 @@ async def _load_server_tools(server: dict) -> List[BaseTool]:
 async def get_mcp_tools() -> List[BaseTool]:
     """装配启用中 MCP 服务的远程工具（进程内缓存 + TTL）。
 
-    单个服务加载失败只跳过该服务；跨服务同名工具先到先得（与内置工具的去重
-    在 ``registry.build_tools_async`` 里做）。
-
-    Returns:
-        远程工具列表；开关关闭 / 依赖缺失 / 存储不可用 / 全部服务失败时为空列表。
+    单个服务加载失败只跳过该服务，跨服务同名工具先到先得；开关关闭 / 依赖缺失 / 全部失败时返回空列表。
     """
     global _mcp_cache
     if not settings.AGENT_MCP_ENABLED:
@@ -141,13 +110,9 @@ async def get_mcp_tools() -> List[BaseTool]:
 
 
 async def get_skills_prompt() -> str:
-    """拼出启用中技能的**元数据目录**（进程内缓存 + TTL），供提示词常驻。
+    """拼出启用中技能的元数据目录（进程内缓存 + TTL），供提示词常驻。
 
-    渐进式披露第一级：这里只放 name + description，不放正文；模型判断相关时经
-    ``load_skill`` 工具按需取正文（第二级），资源目录按需读取（第三级）。
-
-    Returns:
-        目录文本；无启用技能 / 读取失败时为空串。
+    只放 name + description，正文由模型经 `load_skill` 按需取回；无启用技能或读取失败时返回空串。
     """
     global _skills_cache
     now = time.monotonic()
@@ -182,17 +147,6 @@ async def get_skills_prompt() -> str:
 
 
 async def test_mcp_server(server: dict) -> List[dict]:
-    """管理页「测试连接」：即时连接一次并返回工具清单（不走缓存）。
-
-    Args:
-        server: 服务配置字典（可以是尚未保存的表单数据）。
-
-    Returns:
-        ``[{"name", "description"}]`` 工具摘要列表。
-
-    Raises:
-        ImportError: 未安装 ``langchain-mcp-adapters``，由路由层转成可读提示。
-        Exception: 连接 / 握手 / 超时失败，由路由层转成可读提示。
-    """
+    """管理页「测试连接」：即时连接一次并返回工具清单（不走缓存），失败由路由层转成可读提示。"""
     tools = await _load_server_tools(server)
     return [{"name": t.name, "description": (t.description or "").strip()[:200]} for t in tools]

@@ -1,11 +1,7 @@
 """Nacos 服务注册与心跳保活。
 
-启动时把 ai-service 注册进 Nacos（供网关 ``lb://ai-service`` 发现），并在后台线程
-持续发送心跳；心跳发现实例丢失时自动重新注册。注册失败**不阻断启动**——服务照常对外
-提供能力，只是网关可能发现不到它。
-
-为什么有两套注册实现：``nacos-sdk-python`` 是可选依赖（未装则 import 失败），
-而心跳保活又必须可靠，因此 SDK 不可用时直接走 HTTP OpenAPI，功能等价。
+启动时注册 ai-service 供网关 `lb://ai-service` 发现，后台线程持续心跳，实例丢失时自动重注册；
+注册失败不阻断启动。SDK 是可选依赖，未安装时等价降级到 HTTP OpenAPI。
 """
 
 import logging
@@ -35,15 +31,7 @@ _WILDCARD_IPS = frozenset({"0.0.0.0", "::", "[::]"})
 def _detect_local_ip() -> str:
     """探测本机对外网卡地址。
 
-    用 UDP ``connect`` 让内核按路由表选出出接口并填好源地址——不会真的发包，
-    因此不要求目标可达，也不产生任何流量。
-
-    探测顺序：先试 Nacos 地址（选出的正是到注册中心那条路上的网卡），再试公网地址。
-    Nacos 部署在本机时（``NACOS_SERVER_ADDR=localhost``）必须跳过，否则会探回
-    ``127.0.0.1``，等于什么都没做——这正是把注册地址写死成回环的那种退化。
-
-    Returns:
-        点分十进制 IPv4 地址；没有可用路由时回退 ``127.0.0.1``。
+    用 UDP `connect` 让内核按路由表选出出接口（不发包）；Nacos 在本机时跳过以免探回回环，无路由时回退 `127.0.0.1`。
     """
     # NACOS_SERVER_ADDR 允许带 http:// 前缀与端口，这里只取主机名用于探测。
     nacos_host = (settings.NACOS_SERVER_ADDR.split("//")[-1]
@@ -77,14 +65,7 @@ def _detect_local_ip() -> str:
 
 
 def _is_loopback_host(host: str) -> bool:
-    """判断主机名是否指向本机回环。
-
-    Args:
-        host: 主机名或 IP 字面量（可能为空）。
-
-    Returns:
-        True 表示 ``localhost`` / ``127.x`` / ``::1`` 这类回环目标。
-    """
+    """判断主机名是否指向本机回环（`localhost` / `127.x` / `::1`）"""
     lowered = (host or "").strip().lower()
     if not lowered:
         return True
@@ -97,11 +78,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _self_reachable(ip: str, port: int) -> bool:
-    """用注册地址回连自己，确认这个地址真的能建立连接。
-
-    Returns:
-        True 表示能连上；False 表示不可达（端口未监听 / 只绑了回环 / 网卡被拦）。
-    """
+    """用注册地址回连自己，确认该地址真的能建立连接"""
     try:
         with socket.create_connection((ip, port), timeout=_SELF_CHECK_TIMEOUT_SECONDS):
             return True
@@ -112,30 +89,13 @@ def _self_reachable(ip: str, port: int) -> bool:
 def _resolve_advertise_ip(configured_ip: str, port: int, bind_host: str = "") -> str:
     """确定最终写入注册中心的 IP。
 
-    做法是「候选列表 + 回连自检取第一个可达的」，而不是单点判断——因为配置、监听地址、
-    探测结果三者都可能不一致（典型场景：配置文件写 `AI_SERVICE_HOST=127.0.0.1`，
-    实际用 `uvicorn --host 0.0.0.0` 启动）。只有真能连上的地址才值得注册出去。
-
-    候选顺序：
-        1. ``AI_SERVICE_IP`` 显式配置（若它本身是回环、而监听地址不是，会被忽略并告警）；
-        2. 自动探测（沿到 Nacos 的路由选网卡）；
-        3. ``AI_SERVICE_HOST`` 具体监听地址（只听某张网卡时，探测可能选到另一张）；
-        4. 回环地址兜底。
-
-    Args:
-        configured_ip: ``AI_SERVICE_IP`` 配置值，空串或通配地址表示跳过。
-        bind_host: ``AI_SERVICE_HOST``，即 uvicorn 实际绑定的地址。
-
-    Returns:
-        最终注册用的 IPv4 地址；全部不可达时退回 ``127.0.0.1`` 并告警。
+    按「候选列表 + 回连自检」取第一个可达地址：配置、监听地址与探测结果可能三者不一致，只有真能连上的才值得注册。
     """
     configured = (configured_ip or "").strip()
     bind = (bind_host or "").strip()
     bind_is_loopback = _is_loopback_host(bind)
 
-    # 显式配了回环、但监听的是对外地址：两个意图自相矛盾。
-    # 回环地址的回连自检必然通过，放任它参与竞争就会「永远注册 127.0.0.1 且不报任何错」，
-    # 所以这里直接忽略这个配置项——多机部署最容易被这条坑到。
+    # 显式配了回环、但监听的是对外地址：回环自检必然通过，放任它参与竞争会永远注册 127.0.0.1，直接忽略该配置。
     if configured and _is_loopback_host(configured) and not bind_is_loopback:
         logger.warning(
             "AI_SERVICE_IP=%s 是回环地址，与监听地址 %s（对外提供服务）矛盾，已忽略该配置；"
@@ -173,8 +133,7 @@ def _resolve_advertise_ip(configured_ip: str, port: int, bind_host: str = "") ->
 class NacosRegistrar:
     """Nacos 服务实例注册器。
 
-    实例以 ``ephemeral=true``（临时实例）注册，健康状态由心跳维持——心跳停了实例会被
-    自动摘除，这也是进程被 kill 后网关不再路由到它的原因。
+    实例以 `ephemeral=true` 临时注册，健康状态由心跳维持，心跳停止即被自动摘除。
     """
 
     def __init__(self, server_addr: str, service_name: str, ip: str, port: int,
@@ -192,12 +151,9 @@ class NacosRegistrar:
 
 
     def register(self) -> None:
-        """注册实例并启动心跳线程。
+        """确定注册地址并注册实例，随后启动心跳线程。
 
-        注册地址在**这里**才确定，而不是构造时：进程是先绑定端口、再触发 lifespan startup，
-        只有到这一步回连自检才能反映真实的监听状态（构造时端口还没起来，自检必然失败）。
-
-        注册失败只记日志，不发异常：服务可用性优先于服务发现的完整性。
+        地址在这里才确定：进程先绑定端口再触发 startup，此时回连自检才能反映真实监听状态；注册失败只记日志。
         """
         self._ip = _resolve_advertise_ip(self._ip, self._port, settings.AI_SERVICE_HOST)
         registered = self._register_via_sdk() or self._register_via_openapi()
@@ -207,10 +163,7 @@ class NacosRegistrar:
         self._start_beat_thread()
 
     def deregister(self) -> None:
-        """注销实例并停止心跳线程。
-
-        先停心跳再注销，避免刚注销就被心跳线程重新注册回去。
-        """
+        """先停心跳再注销实例，避免刚注销就被心跳线程重新注册回去"""
         self._stop_beat_thread()
         done = False
         if self._sdk_client is not None:
@@ -226,11 +179,7 @@ class NacosRegistrar:
 
 
     def _register_via_sdk(self) -> bool:
-        """优先用官方 SDK 注册（自带心跳与重连）。
-
-        Returns:
-            True 表示注册成功；SDK 未安装或调用失败时返回 False，由调用方降级 OpenAPI。
-        """
+        """优先用官方 SDK 注册（自带心跳与重连），失败返回 False 由调用方降级 OpenAPI"""
         try:
             import nacos
         except ImportError:
@@ -250,11 +199,7 @@ class NacosRegistrar:
             return False
 
     def _register_via_openapi(self) -> bool:
-        """用 HTTP OpenAPI 注册（不依赖 SDK）。
-
-        Returns:
-            True 表示注册成功（HTTP 200 且响应体含 ``ok``）。
-        """
+        """用 HTTP OpenAPI 注册（不依赖 SDK），HTTP 200 且响应体含 `ok` 视为成功"""
         url = f"http://{self._server_addr}/nacos/v1/ns/instance"
         params = {
             "serviceName": self._service_name,
@@ -279,8 +224,7 @@ class NacosRegistrar:
             return False
 
     def _deregister_via_openapi(self) -> None:
-        """用 HTTP OpenAPI 注销实例。
-        """
+        """用 HTTP OpenAPI 注销实例"""
         url = f"http://{self._server_addr}/nacos/v1/ns/instance"
         params = {
             "serviceName": self._service_name,
@@ -302,10 +246,7 @@ class NacosRegistrar:
 
 
     def _start_beat_thread(self) -> None:
-        """启动守护心跳线程（已启动则跳过）。
-
-        ``daemon=True``：主进程退出时线程不阻塞关闭流程。
-        """
+        """启动守护心跳线程（已启动则跳过），`daemon=True` 不阻塞进程退出"""
         if self._beat_thread is not None and self._beat_thread.is_alive():
             return
         self._running = True
@@ -314,19 +255,14 @@ class NacosRegistrar:
         self._beat_thread.start()
 
     def _stop_beat_thread(self) -> None:
-        """通知心跳线程退出并等待其结束（最多 2 秒）。
-        """
+        """通知心跳线程退出并最多等待 2 秒"""
         self._running = False
         if self._beat_thread is not None and self._beat_thread.is_alive():
             self._beat_thread.join(timeout=2)
         self._beat_thread = None
 
     def _reregister_if_needed(self, reason: str) -> None:
-        """在节流窗口内重新注册实例。
-
-        Args:
-            reason: 触发原因（写入日志便于排查是「心跳失败」还是「实例被摘除」）。
-        """
+        """在节流窗口内重新注册实例，`reason` 写入日志便于区分触发来源"""
         now = time.monotonic()
         if now - self._last_reregister_ts < _REREGISTER_MIN_INTERVAL_SECONDS:
             return
@@ -343,14 +279,7 @@ class NacosRegistrar:
             logger.warning("Nacos 重新注册失败，将在下次心跳继续尝试（受 30 秒节流约束）")
 
     def _beat_loop(self) -> None:
-        """心跳主循环（同步线程）。
-
-        每 5 秒发一次心跳；识别两类异常：显式「实例不存在」即刻重注册，
-        其它失败累计到阈值后重注册。
-
-        Returns:
-            None（线程结束）。
-        """
+        """心跳主循环（同步线程）：每 5 秒一次，实例不存在或连续失败达到阈值时触发重注册"""
         url = f"http://{self._server_addr}/nacos/v1/ns/instance/beat"
         params = {
             "serviceName": self._service_name,
@@ -365,8 +294,7 @@ class NacosRegistrar:
             try:
                 resp = httpx.put(url, params=params, timeout=_HTTP_TIMEOUT_SECONDS)
                 body = (resp.text or "").lower()
-                # Nacos 对已摘除的实例返回 200 + RESOURCE_NOT_FOUND：这是明确信号，
-                # 不必等失败计数攒满，立即重注册。
+                # Nacos 对已摘除的实例返回 200 + RESOURCE_NOT_FOUND：明确信号，不必等失败计数，立即重注册。
                 if resp.status_code == 200 and (
                         "resource_not_found" in body or "not found" in body or "20404" in body):
                     fail_count = 0
@@ -385,8 +313,7 @@ class NacosRegistrar:
                 if fail_count >= _BEAT_FAIL_THRESHOLD:
                     self._reregister_if_needed(f"心跳连续失败 {fail_count} 次")
                     fail_count = 0
-            # 分 10 次小睡而不是一次 sleep(5)：停机时最多 0.5 秒就能退出线程，
-            # 避免关闭流程被心跳间隔拖住。
+            # 分 10 次小睡：停机时最多 0.5 秒即可退出线程，避免关闭流程被心跳间隔拖住。
             for _ in range(10):
                 if not self._running:
                     return
@@ -404,8 +331,7 @@ registrar = NacosRegistrar(
 
 
 def register() -> None:
-    """注册实例（吞掉所有异常，保证启动流程不被注册中心问题阻断）。
-    """
+    """注册实例，吞掉所有异常保证启动流程不被注册中心问题阻断"""
     try:
         registrar.register()
     except Exception:
@@ -413,8 +339,7 @@ def register() -> None:
 
 
 def deregister() -> None:
-    """注销实例（吞掉所有异常，保证停机流程不被注册中心问题阻断）。
-    """
+    """注销实例，吞掉所有异常保证停机流程不被注册中心问题阻断"""
     try:
         registrar.deregister()
     except Exception:

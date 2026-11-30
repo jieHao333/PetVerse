@@ -1,11 +1,6 @@
-"""文档片段切分。
+"""文档片段切分：把 `ParsedDocument` 按标题层级切成适合向量化与检索的片段，并在每片前补「文档｜分类｜小节」上下文。
 
-把解析后的 ``ParsedDocument``（按标题层级组织的小节）切成适合向量化与检索的片段，
-并在每个片段前补一行「文档｜分类｜小节」上下文，使其脱离原文后仍能自我说明。
-
-三档长度参数的配合：
-    ``chunk_size`` 目标长度（尽量不超过）、``chunk_min`` 合并下限（更短的小节并入上一节）、
-    ``chunk_max`` 硬上限（超长单句只能强制截断）。
+三档长度参数配合：`chunk_size` 目标长度、`chunk_min` 合并下限（更短的小节并入上一节）、`chunk_max` 硬上限（超长单句强制截断）。
 """
 
 import re
@@ -22,10 +17,7 @@ _TABLE_ROW = re.compile(r"^\s*\|.*\|\s*$")
 
 @dataclass
 class Chunk:
-    """单个知识片段。
-
-    ``content`` 已包含上下文前缀行；其余字段最终会落库到 ``kb_chunk``。
-    """
+    """单个知识片段，`content` 已含上下文前缀行，其余字段最终落库到 `kb_chunk`。"""
 
     content: str
     chunk_index: int
@@ -40,16 +32,7 @@ class Chunk:
 
 def split_document(doc: ParsedDocument, chunk_size: int = 600,
                    chunk_min: int = 80, chunk_max: int = 900) -> List[Chunk]:
-    """把文档切成片段列表。
-
-    Args:
-        chunk_size: 目标片段长度（字符数）。
-        chunk_min: 小节长度下限，短于此值尝试并入前一节。
-        chunk_max: 片段硬上限，超长内容强制按此长度断开。
-
-    Returns:
-        片段列表，``chunk_index`` 从 0 连续递增。
-    """
+    """把文档切成片段列表，`chunk_index` 从 0 连续递增"""
     # 先合并过短小节：一二级标题下只有一两句话时，单独成片段会缺乏上下文且浪费向量。
     merged = _merge_short_sections(doc.sections, chunk_size, chunk_min)
     chunks: List[Chunk] = []
@@ -77,14 +60,7 @@ def split_document(doc: ParsedDocument, chunk_size: int = 600,
 
 
 def _context_prefix(doc: ParsedDocument, section_path: str) -> str:
-    """构造片段首行的上下文前缀。
-
-    Args:
-        section_path: 小节路径（``章 > 节``）。
-
-    Returns:
-        ``文档标题｜分类｜小节`` 形式的字符串（缺项自动省略）。
-    """
+    """构造片段首行的「文档标题｜分类｜小节」上下文前缀，缺项自动省略"""
     parts = [doc.title]
     if doc.category:
         parts.append(doc.category)
@@ -96,17 +72,7 @@ def _context_prefix(doc: ParsedDocument, section_path: str) -> str:
 
 def _merge_short_sections(sections: List[Section], chunk_size: int,
                           chunk_min: int) -> List[Section]:
-    """把过短小节并入前一节。
-
-    只与「紧邻的上一节」合并，不做全局聚合：跨章节合并会混淆语义，
-    宁可让短小节独立存在。
-
-    Args:
-        chunk_size: 合并后的长度上限。
-
-    Returns:
-        合并后的小节列表。
-    """
+    """把过短小节并入紧邻的上一节，不跨章节全局聚合以免混淆语义"""
     out: List[Section] = []
     for sec in sections:
         if out and len(sec.text) < chunk_min:
@@ -121,14 +87,7 @@ def _merge_short_sections(sections: List[Section], chunk_size: int,
 
 
 def _split_section(section: Section, chunk_size: int, chunk_max: int) -> List[str]:
-    """切分单个小节。
-
-    Args:
-        chunk_max: 硬上限。
-
-    Returns:
-        文本片段列表。
-    """
+    """切分单个小节：含表格的走表格专用切分，其余按句切"""
     text = section.text.strip()
     if not text:
         return []
@@ -144,14 +103,7 @@ def _split_section(section: Section, chunk_size: int, chunk_max: int) -> List[st
 
 
 def _split_by_sentences(text: str, chunk_size: int, chunk_max: int) -> List[str]:
-    """按句切分，并在片段间保留一句重叠。
-
-    Args:
-        chunk_max: 硬上限（超长单句按此长度硬切）。
-
-    Returns:
-        片段列表（已 strip 并剔除空白项）。
-    """
+    """按句切分并在片段间保留一句重叠，超长单句按 `chunk_max` 硬切"""
     sentences = [s for s in _SENT_SPLIT.split(text) if s and s.strip()]
     if not sentences:
         # 没有任何句末标点（如纯列表、无标点长段落），只能按硬上限切。
@@ -162,8 +114,7 @@ def _split_by_sentences(text: str, chunk_size: int, chunk_max: int) -> List[str]
     length = 0
     for sent in sentences:
         if len(sent) > chunk_max:
-            # 单句超过硬上限：先收尾当前片段，再把长句按 chunk_max 均分，
-            # 否则这个片段会突破向量化接口的长度限制。
+            # 单句超过硬上限：先收尾当前片段，再把长句按 `chunk_max` 均分以免超出向量化长度限制。
             if current:
                 pieces.append("".join(current))
                 current, length = [], 0
@@ -172,8 +123,7 @@ def _split_by_sentences(text: str, chunk_size: int, chunk_max: int) -> List[str]
             continue
         if length + len(sent) > chunk_size and current:
             pieces.append("".join(current))
-            # 重叠一句：把上一片段的最后一句带到下一片段开头，
-            # 避免「因为…」和「所以…」被切到两个片段后语义断裂。
+            # 重叠一句：把上一片段的最后一句带到下一片段开头，避免因果句被切断后语义断裂。
             current = [current[-1], sent] if len(current) > 1 else [sent]
             length = sum(len(s) for s in current)
         else:
@@ -185,20 +135,13 @@ def _split_by_sentences(text: str, chunk_size: int, chunk_max: int) -> List[str]
 
 
 def _split_table_block(lines: List[str], chunk_size: int, chunk_max: int) -> List[str]:
-    """切分含表格的小节：普通文本按句切，表格按行切并在每片重复表头。
-
-    Args:
-        chunk_max: 硬上限。
-
-    Returns:
-        片段列表。
-    """
+    """切分含表格的小节：普通文本按句切，表格按行切并在每片重复表头"""
     pieces: List[str] = []
     prose: List[str] = []
     table: List[str] = []
 
     def flush_prose() -> None:
-        """把累积的普通文本按句切分后加入结果。"""
+        """把累积的普通文本按句切分后加入结果"""
         if not prose:
             return
         # 递归调用 _split_section：普通文本段落不含表格，会走按句切分分支。
@@ -206,12 +149,11 @@ def _split_table_block(lines: List[str], chunk_size: int, chunk_max: int) -> Lis
         prose.clear()
 
     def flush_table() -> None:
-        """把累积的表格按行切分后加入结果。"""
+        """把累积的表格按行切分后加入结果"""
         if not table:
             return
         header, rows = _extract_table_header(table)
-        # 每个表格片段都从表头开始：否则后续片段只有数据行，
-        # 「| 2 | 4.5kg |」脱离表头后就失去了「这列是什么」的信息。
+        # 每个表格片段都从表头开始，否则数据行脱离表头后无从判断列含义。
         chunk = list(header)
         size = sum(len(r) for r in chunk)
         for row in rows:
@@ -244,14 +186,7 @@ def _split_table_block(lines: List[str], chunk_size: int, chunk_max: int) -> Lis
 
 
 def _extract_table_header(table_lines: List[str]) -> tuple[List[str], List[str]]:
-    """从表格行里分离表头（含分隔行）与数据行。
-
-    Markdown 表格的结构是「表头行 + 分隔行（|---|）+ 数据行」，只有把分隔行也归入表头，
-    每个片段才是一张语法完整的表格。
-
-    Returns:
-        ``(表头行列表, 数据行列表)``。
-    """
+    """从表格行里分离表头（含分隔行）与数据行，保证每片都是语法完整的表格"""
     header: List[str] = []
     rows: List[str] = []
     for i, line in enumerate(table_lines):

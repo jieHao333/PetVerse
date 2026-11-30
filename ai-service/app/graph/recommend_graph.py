@@ -1,11 +1,6 @@
-"""个性化推荐编排图。
+"""个性化推荐编排图：结合用户画像从商城商品与社区动态中召回候选，LLM 重排并附推荐理由，失败或 mock 时退回启发式排序。
 
-结合用户画像（宠物、订单、购物车、评价、动态）从商城商品与社区动态中挑选并排序，
-产出「带推荐理由」的推荐流。排序优先用 LLM 重排，失败或 mock 模式下退回启发式排序。
-
-核心约束：**不推荐与用户饲养物种无关的内容**（只养花枝鼠的用户不该看到猫爬架）。
-这条约束在候选过滤（``_is_off_species``）、提示词、以及合并阶段三处同时施加，
-因为单靠提示词无法保证模型遵守。
+核心约束：不推荐与用户饲养物种无关的内容，该约束在候选过滤、提示词与合并阶段三处同时施加。
 """
 
 import asyncio
@@ -23,11 +18,11 @@ from app.schemas import RecommendResult
 
 logger = logging.getLogger(__name__)
 
-# 缓存版本号：调整召回/排序逻辑后手动 +1，可让旧结构缓存立即失效（避免上线后仍吐旧数据）。
-# v9：重排不再做启发式降级（模型未返回条目时直接抛异常），旧缓存里的兜底结果随之作废。
+# 缓存版本号：调整召回 / 排序逻辑后手动 +1，让旧结构缓存立即失效（v9 起重排失败不再降级）。
 _CACHE_VERSION = "v9"
 
-# ── 召回规模参数 ──────────────────────────────────────────────────────────
+# 召回规模参数
+
 # 关键词数量直接决定并发请求数：首页商品每词 6 条、动态每词 4 条；商城商品每词 10 条。
 _MAX_KEYWORDS = 5
 _MAX_POST_KEYWORDS = 2
@@ -40,8 +35,7 @@ _HOT_POST_LIMIT = 8
 # 送入 LLM 重排的候选上限：再多会超出上下文且显著增加成本。
 _CANDIDATE_POOL = 24
 _TOP_N = 8
-# 商城「猜你喜欢」是纯商品场景，展示名额与召回量都比首页混排大：
-# 兜底召回若仍用 8/12 条，去重加物种过滤后凑不满 14 个名额。
+# 商城「猜你喜欢」是纯商品场景，名额与召回量都比首页大，否则去重加物种过滤后凑不满 14 个。
 _SHOP_TOP_N = 14
 _SHOP_PRODUCT_PER_KEYWORD = 10
 _SHOP_PRODUCT_BACKUP_LIMIT = 14
@@ -51,7 +45,7 @@ _HOME_SPACE_MAX = _TOP_N // 2
 
 
 def _top_n(scene: str) -> int:
-    """对外推荐条数上限：商城纯商品 14 条，首页混排 8 条。"""
+    """对外推荐条数上限：商城纯商品 14 条，首页混排 8 条"""
     return _SHOP_TOP_N if scene == "shop" else _TOP_N
 
 
@@ -66,14 +60,12 @@ _SPECIES_TOKENS: Dict[str, List[str]] = {
     "爬宠": ["守宫", "蜥蜴", "角蛙", "蛇", "蜘蛛", "寄居蟹"],
     "鱼": ["观赏鱼", "金鱼", "锦鲤", "斗鱼", "鱼"],
 }
-# 按词长倒序排列，配合 _species_order 的「最长优先」扫描：
-# 「花枝鼠」必须先于「鼠」命中，否则会被归到错误的物种组。
+# 按词长倒序排列，保证「花枝鼠」先于「鼠」命中，否则会归到错误的物种组。
 _TOKEN_INDEX = tuple(sorted(
     ((token, group) for group, tokens in _SPECIES_TOKENS.items() for token in tokens),
     key=lambda x: (-len(x[0]), x[0])))
 
-# 用于发起搜索的词：只取多字词。「猫」「狗」这类单字搜出来的结果噪声太大，
-# 而「花枝鼠」「金丝熊」足够精确。
+# 搜索词只取多字词：「猫」「狗」这类单字搜出来噪声太大，「花枝鼠」足够精确。
 _GROUP_SEARCH_LEADS: Dict[str, List[str]] = {
     group: [token for token in tokens if len(token) > 1]
     for group, tokens in _SPECIES_TOKENS.items()
@@ -81,7 +73,7 @@ _GROUP_SEARCH_LEADS: Dict[str, List[str]] = {
 
 
 class RecommendState(TypedDict, total=False):
-    """推荐图状态。``total=False`` 让各节点只返回自己产出的字段。"""
+    """推荐图状态。`total=False` 让各节点只返回自己产出的字段。"""
 
     user_id: int
     scene: str
@@ -95,18 +87,7 @@ class RecommendState(TypedDict, total=False):
 
 
 def _species_order(text: str) -> List[str]:
-    """按出现顺序抽取文本中的物种组（去重）。
-
-    逐字符扫描 + 最长匹配，而不是简单 ``in`` 判断：一句话里可能同时出现「猫」和「猫砂」，
-    也可能出现「花枝鼠」这种必须整体匹配的词；顺序信息在 ``_is_off_species`` 里用于
-    判断「标题首要说的是哪个物种」。
-
-    Args:
-        text: 待分析文本（商品名 / 标题 / 描述）。
-
-    Returns:
-        物种组列表，按首次出现位置排序。
-    """
+    """按出现顺序抽取文本中的物种组并去重，逐字符最长匹配避免「花枝鼠」被拆成「鼠」"""
     ordered: List[str] = []
     lowered = (text or "").lower()
     pos = 0
@@ -124,28 +105,14 @@ def _species_order(text: str) -> List[str]:
 
 
 def _species_of(text: str) -> Set[str]:
-    """抽取文本涉及的物种组集合。
-
-    Returns:
-        物种组集合；无命中时为空集。
-    """
+    """抽取文本涉及的物种组集合，无命中时为空集"""
     return set(_species_order(text))
 
 
 def _build_intent(profile: Dict[str, Any]) -> Tuple[List[str], List[str], List[str]]:
-    """从用户画像推导召回关键词与「自家物种」。
+    """从用户画像推导召回关键词与「自家物种」，返回 `(keywords, own_groups, own_words)`。
 
-    主路径看宠物档案的 species / breed；没有宠物档案时退而求其次，
-    从购物车、评价、订单、自己发的动态里推断用户在意的物种（新用户常见情况）。
-
-    Args:
-        profile: ``gather_profile`` 产出的画像。
-
-    Returns:
-        ``(keywords, own_groups, own_words)``：
-            - keywords：用于搜索的关键词（含物种组及其同义词），已截断；
-            - own_groups：用户饲养的物种组（用于过滤）；
-            - own_words：用户自己填写的物种原词（用于生成推荐理由的措辞）。
+    主路径看宠物档案，无档案时从数据中台画像与购物车 / 评价 / 订单 / 动态推断。
     """
     keywords: List[str] = []
     own_words: List[str] = []
@@ -176,8 +143,7 @@ def _build_intent(profile: Dict[str, Any]) -> Tuple[List[str], List[str], List[s
             groups |= _species_of(sp)
 
     if not groups:
-        # 仍无物种：从行为数据里拼一段文本推断物种。只需判断「买了/看了什么」，
-        # 因此把商品名与动态标题拼起来统一做一次抽取即可。
+        # 仍无物种：把商品名与动态标题拼成一段文本统一抽取。
         touched: List[str] = []
         for item in (profile.get("cart") or []) + (profile.get("reviews") or []):
             if item.get("productName"):
@@ -200,19 +166,7 @@ def _build_intent(profile: Dict[str, Any]) -> Tuple[List[str], List[str], List[s
 
 
 def _is_off_species(cand: Dict[str, Any], own_groups: Set[str]) -> bool:
-    """判断候选是否为「别的物种的专属内容」。
-
-    判定规则：标题里出现了用户不养的物种，且要么完全没有用户养的物种，要么该外来物种
-    出现在标题最前面（说明它是主推对象）。这样「猫狗通用」的标题不会被误杀，
-    而「猫爬架」对养鼠用户会被正确排除。
-
-    Args:
-        cand: 候选（需含 ``title``）。
-        own_groups: 用户饲养的物种组；为空时不做过滤（新用户没有依据）。
-
-    Returns:
-        True 表示应当排除。
-    """
+    """判断候选是否为「别的物种的专属内容」：标题出现外来物种，且无自家物种或外来物种居首时才排除"""
     if not own_groups:
         return False
     order = _species_order(cand.get("title") or "")
@@ -224,14 +178,7 @@ def _is_off_species(cand: Dict[str, Any], own_groups: Set[str]) -> bool:
 
 
 def _as_number(value: Any) -> int:
-    """把接口返回的「可能是字符串的数字」安全转成整数。
-
-    Args:
-        value: 任意值（后端有时把数值序列化成字符串）。
-
-    Returns:
-        整数值；无法转换时返回 0。
-    """
+    """把后端可能序列化成字符串的数字安全转成整数，无法转换时返回 0"""
     try:
         return int(float(value or 0))
     except (TypeError, ValueError):
@@ -239,14 +186,7 @@ def _as_number(value: Any) -> int:
 
 
 def _first_image_url(media_list: Any) -> str:
-    """取动态的第一张图片地址。
-
-    Args:
-        media_list: 动态的 ``mediaList`` 字段。
-
-    Returns:
-        图片 URL；没有图片时返回空串。
-    """
+    """取动态的第一张图片地址，没有图片时返回空串"""
     if not isinstance(media_list, list):
         return ""
     for media in media_list:
@@ -263,16 +203,9 @@ def _first_image_url(media_list: Any) -> str:
 
 
 def _relevance(cand: Dict[str, Any], own_groups: Set[str]) -> float:
-    """启发式相关度打分（用于候选排序与 LLM 失败时的兜底）。
+    """启发式相关度打分，可为负：标题命中自家物种 +3、仅描述命中 +1.5，标题出现外来物种 -2 起扣。
 
-    分数语义（非概率）：出现在标题中的自家物种 +3，仅出现在描述中 +1.5，
-    标题出现外来物种 -2 且每多一个再 -1；定向召回 +1；动态按点赞量最多 +0.5。
-
-    Args:
-        cand: 候选（含 ``title`` / ``_desc`` / ``_targeted`` / ``type`` / ``likeCount``）。
-
-    Returns:
-        相关度分数（可为负）。
+    定向召回 +1，动态按点赞量最多 +0.5。
     """
     in_title = _species_of(cand.get("title") or "")
     in_text = in_title | _species_of(cand.get("_desc") or "")
@@ -296,14 +229,7 @@ def _relevance(cand: Dict[str, Any], own_groups: Set[str]) -> float:
 
 
 def _item_reason(cand: Dict[str, Any], own_groups: Set[str], own_words: List[str]) -> str:
-    """生成规则版推荐理由（LLM 不可用或补充候选时使用）。
-
-    Args:
-        own_words: 用户填写的物种原词（用于措辞，比物种组更贴近用户表述）。
-
-    Returns:
-        不超过一句话的推荐理由。
-    """
+    """生成规则版推荐理由（LLM 不可用或补充候选时使用），措辞优先用用户填写的物种原词"""
     touched = _species_of(cand.get("title") or "") | _species_of(cand.get("_desc") or "")
     if own_groups and (touched & own_groups):
         # 优先挑一个「其物种组与候选有交集」的原词，避免说成「养猫的用户」而用户填的是「英短」。
@@ -313,17 +239,8 @@ def _item_reason(cand: Dict[str, Any], own_groups: Set[str], own_words: List[str
 
 
 def _to_item(cand: Dict[str, Any], reason: str, score: float) -> Dict[str, Any]:
-    """把内部候选转成对外结构。
-
-    Args:
-        cand: 内部候选（含 ``_`` 前缀的内部字段）。
-        score: 对外相关度（0~1）。
-
-    Returns:
-        去掉内部字段、补上 reason / score 的字典。
-    """
-    # 剔除 `_targeted` / `_desc` / `_score` 等内部字段：它们只服务于排序，
-    # 暴露出去既增大响应体，也会让人误以为是接口契约的一部分。
+    """把内部候选转成对外结构，去掉 `_` 前缀字段并补上 reason / score"""
+    # 剔除 `_targeted` / `_desc` / `_score` 等内部字段：它们只服务排序，不属于接口契约。
     item = {k: v for k, v in cand.items() if not k.startswith("_")}
     item["reason"] = reason
     item["score"] = score
@@ -334,10 +251,7 @@ def _to_item(cand: Dict[str, Any], reason: str, score: float) -> Dict[str, Any]:
 
 
 def _model_prob(weights: List[float], ctr: float, hot: float, exposure: float) -> float:
-    """逻辑回归点击概率。特征口径与数据中台训练端严格一致：
-
-    x = [1(偏置), ctr, min(hot,100)/100, log1p(exposure)/10]，避免训练-服务偏斜。
-    """
+    """逻辑回归点击概率，特征 `[1, ctr, min(hot,100)/100, log1p(exposure)/10]` 与数据中台训练端严格一致，避免训练-服务偏斜"""
     x = [1.0, max(0.0, min(1.0, ctr)), max(0.0, min(100.0, hot)) / 100.0,
          math.log1p(max(exposure, 0.0)) / 10.0]
     z = sum(float(w) * xi for w, xi in zip(weights, x))
@@ -348,14 +262,7 @@ def _model_prob(weights: List[float], ctr: float, hot: float, exposure: float) -
 
 
 async def gather_profile(state: RecommendState) -> Dict[str, Any]:
-    """画像聚合节点：并行拉取用户的宠物、订单、购物车、评价、动态。
-
-    Args:
-        state: 图状态（读 ``user_id``）。
-
-    Returns:
-        ``{"profile": {...}}``：五项数据均为列表（失败项退化为空列表）。
-    """
+    """画像聚合节点：并行拉取宠物、订单、购物车、评价、动态与中台画像，失败项退化为空列表"""
     user_id = state.get("user_id", 0)
     pets, orders, cart, reviews, my_posts, data_profile = await asyncio.gather(
         biz.get_my_pets(user_id),
@@ -368,7 +275,7 @@ async def gather_profile(state: RecommendState) -> Dict[str, Any]:
     )
 
     def _safe(v):
-        """把异常对象 / 非列表值统一成空列表。"""
+        """把异常对象 / 非列表值统一成空列表"""
         return v if isinstance(v, (list, dict)) else []
 
     profile = {
@@ -384,23 +291,14 @@ async def gather_profile(state: RecommendState) -> Dict[str, Any]:
 
 
 async def recall_candidates(state: RecommendState) -> Dict[str, Any]:
-    """候选召回节点：按关键词并发搜索商品 / 动态，过滤后按相关度截断。
-
-    Args:
-        state: 图状态（读 ``user_id`` / ``scene`` / ``profile``）。
-
-    Returns:
-        ``{"keywords", "own_groups", "own_words", "candidates"}``，
-        ``candidates`` 已按相关度降序且不超过 ``_CANDIDATE_POOL`` 条。
-    """
+    """候选召回节点：按关键词并发搜索商品与动态，硬过滤物种后按相关度截断到 `_CANDIDATE_POOL` 条"""
     user_id = state.get("user_id", 0)
     scene = state.get("scene", "home")
     profile = state.get("profile") or {}
     keywords, own_groups_list, own_words = _build_intent(profile)
     own_groups = set(own_groups_list)
 
-    # 每个关键词一个请求，另加一个「兜底请求」（不带头关键词）保证候选池不会因为
-    # 关键词过窄而空掉。商城要凑满 14 条，每词与兜底召回量都比首页大。
+    # 每个关键词一次请求，另加一次无关键词兜底召回，避免关键词过窄时候选池为空。
     shop = scene == "shop"
     per_keyword = _SHOP_PRODUCT_PER_KEYWORD if shop else _PRODUCT_PER_KEYWORD
     product_coros: List[Any] = []
@@ -434,7 +332,7 @@ async def recall_candidates(state: RecommendState) -> Dict[str, Any]:
     seen: Set[Tuple[str, Any]] = set()
 
     def _add(kind: str, raw: dict, targeted: bool) -> None:
-        """去重后把原始数据裁成统一候选结构。"""
+        """去重后把原始数据裁成统一候选结构"""
         rid = raw.get("id")
         # 同一商品会被多个关键词搜到，用 (类型, id) 去重；id 缺失的直接丢弃（无法引用）。
         if rid is None or (kind, rid) in seen:
@@ -505,11 +403,7 @@ async def recall_candidates(state: RecommendState) -> Dict[str, Any]:
 
 
 async def rerank(state: RecommendState) -> Dict[str, Any]:
-    """重排节点：LLM 精选并写推荐理由，失败则启发式排序。
-
-    Returns:
-        ``{"items": [...], "summary": str}``。
-    """
+    """重排节点：LLM 精选条目并写推荐理由，失败直接抛错交由路由层处理"""
     candidates = state.get("candidates") or []
     if not candidates:
         return {"items": [], "summary": "暂时没有可推荐的内容，先去逛逛圈子和商城吧～"}
@@ -521,9 +415,8 @@ async def rerank(state: RecommendState) -> Dict[str, Any]:
     own_words = state.get("own_words") or []
     top_n = _top_n(state.get("scene", "home"))
     profile_text = _profile_digest(profile)
-    # 只给模型 type / 字符串 ID / 标题 / 分类：给全量字段既浪费上下文，也容易诱导模型复述商品详情。
-    # ID 以字符串下发并要求逐字回抄——19 位雪花号若以 JSON 数字形态经过网关，
-    # 可能被按 float64 重编码而改值，字符串形态在两种协议下都原样透传。
+    # 只给模型 type / 字符串 ID / 标题 / 分类，省上下文也避免模型复述商品详情。
+    # ID 以字符串下发：19 位雪花号经 JSON 数字形态可能被 float64 重编码而改值。
     cand_text = "\n".join(
         f"- [{c['type']}] id={c['id']} 标题：{c['title']} 分类：{c.get('category','')}"
         for c in candidates)
@@ -558,25 +451,14 @@ async def rerank(state: RecommendState) -> Dict[str, Any]:
 
 
 def _cache_key(user_id: int, scene: str) -> str:
-    """拼缓存键。
-
-    Args:
-        scene: 场景（home / shop）。
-
-    Returns:
-        形如 ``ai:recommend:v3:home:42`` 的键。
-    """
+    """拼推荐缓存键，形如 `ai:recommend:版本:场景:用户`"""
     return f"ai:recommend:{_CACHE_VERSION}:{scene}:{user_id}"
 
 
 async def persist_cache(state: RecommendState) -> Dict[str, Any]:
     """缓存落盘节点：只缓存非空结果。
 
-    空结果不缓存是刻意的：业务数据短暂故障导致的空推荐若被缓存 5 分钟，
-    用户刷新也看不到内容，体感上就是「推荐坏了」。
-
-    Returns:
-        空字典（该节点不修改状态）。
+    空结果不缓存是刻意的：短暂故障导致的空推荐若被缓存，用户刷新也看不到内容。
     """
     user_id = state.get("user_id", 0)
     scene = state.get("scene", "home")
@@ -589,11 +471,7 @@ async def persist_cache(state: RecommendState) -> Dict[str, Any]:
 
 
 def _profile_digest(profile: Dict[str, Any]) -> str:
-    """把画像压缩成给模型看的简短摘要。
-
-    Returns:
-        多行摘要文本；数据不足时返回一句兜底说明（提示模型只能按热门推荐）。
-    """
+    """把画像压缩成给模型看的简短摘要，数据不足时返回一句兜底说明"""
     lines = []
     pets = profile.get("pets") or []
     if pets:
@@ -637,35 +515,13 @@ def _profile_digest(profile: Dict[str, Any]) -> str:
 
 
 def _identity(cand_type: str, raw_id: Any) -> Tuple[str, str]:
-    """生成候选的唯一标识。
-
-    统一转字符串是必要的：模型返回的 id 可能被写成 ``"42"``，而候选里是 ``42``，
-    不归一化会导致匹配失败、模型挑中的内容被整体丢弃。
-
-    Args:
-        cand_type: ``product`` / ``space``。
-
-    Returns:
-        ``(类型, id 字符串)``。
-    """
+    """生成候选的唯一标识：id 统一转字符串，避免模型返回 `"42"` 与候选 `42` 匹配失败"""
     return cand_type, str(raw_id)
 
 
 def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[str],
                  top_n: int) -> List[Dict[str, Any]]:
-    """把模型选择映射回候选池，产出最终列表。
-
-    只采纳模型的选择（校验 id 存在、不重复、物种合规），不再用启发式补位：
-    模型没推的条目不应以通用文案凑数，数量不足时就少展示几条。
-
-    Args:
-        model_items: 模型输出的 ``RecommendItem`` 列表（``id`` 为候选 ID 字符串）。
-        candidates: 候选池（已按相关度降序）。
-        top_n: 对外条数上限（随场景变化，见 ``_top_n``）。
-
-    Returns:
-        最多 ``top_n`` 条的对外结构列表；全部无效时为空列表。
-    """
+    """把模型选择映射回候选池，校验 id 存在、不重复、物种合规；只采纳模型的选择，不补位凑数"""
     index = {_identity(c["type"], c["id"]): c for c in candidates if c.get("id") is not None}
     merged = []
     picked: Set[Tuple[str, str]] = set()
@@ -686,11 +542,7 @@ def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[
 
 
 def _heuristic_rank(state: RecommendState) -> Dict[str, Any]:
-    """纯规则排序（mock 模式与模型失败时的兜底）。
-
-    Returns:
-        ``{"items": [...], "summary": str}``。
-    """
+    """纯规则排序（mock 模式下的兜底），返回 `items` 与 `summary`"""
     scene = state.get("scene", "home")
     top_n = _top_n(scene)
     own_groups = set(state.get("own_groups") or [])
@@ -723,11 +575,7 @@ _graph = None
 
 
 def get_recommend_graph():
-    """取得（首次调用时编译）推荐图。
-
-    Returns:
-        已编译的图（无 checkpointer / store：推荐是单轮无状态流程）。
-    """
+    """取得推荐图，首次调用时编译（无 checkpointer / store，推荐是单轮无状态流程）"""
     global _graph
     if _graph is not None:
         return _graph
@@ -746,25 +594,13 @@ def get_recommend_graph():
 
 
 async def recommend(user_id: int, scene: str = "home", use_cache: bool = True) -> Dict[str, Any]:
-    """生成个性化推荐流。
-
-    Args:
-        scene: 场景，``home`` 或 ``shop``。
-        use_cache: 是否使用缓存；False 表示强制重算（但仍会回填缓存）。
-
-    Returns:
-        ``{"items": [...], "summary": str}``。
-
-    Raises:
-        Exception: 图执行异常向上抛，由路由层转成统一错误报文。
-    """
+    """生成个性化推荐流，`scene` 取 `home` / `shop`，`use_cache=False` 时强制重算但仍回填缓存"""
     cache_key = _cache_key(user_id, scene)
     if use_cache:
         cached = await cache.get_hot(cache_key)
         if cached is not None:
             return cached
-    # 单飞：并发未命中时只让一个请求真正回源，其余等锁后直接读缓存，
-    # 避免同一用户连点刷新把下游业务服务和 LLM 打满。
+    # 单飞：并发未命中只让一个请求真正回源，其余等锁后读缓存，避免连点刷新打满下游。
     async with cache.single_flight(cache_key):
         if use_cache:
             # 拿到锁后必须复查：等锁期间前一个请求可能已经把结果写进缓存。

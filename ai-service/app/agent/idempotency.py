@@ -1,21 +1,7 @@
-"""对话内写操作的幂等保护。
+"""对话内写操作的幂等保护：同一轮里相同工具 + 相同参数最多真正执行一次，命中直接重放上次结果。
 
-同一轮对话里，同一个写操作（相同工具 + 相同参数）最多真正执行一次。
-命中时直接返回上一次的成功结果，不再发起下游请求。
-
-为什么需要它：
-    1. 部分模型会在一条回复里把同一个调用发两遍（尤其并行 tool_calls 场景）；
-    2. 路由层的「首帧前失败自动重试」会重新跑一遍图，已经执行过的写操作会被再执行一次；
-    3. 加购接口是**累加**语义（``POST /shop/cart`` 重复调用会把数量翻倍）——
-       重复执行不是「多此一举」，而是真实的数据错误。
-
-为什么只缓存成功结果：
-    失败可能源于瞬时故障（超时、限流），用户重试应当真正重试；成功则不可重复。
-
-作用域与局限：
-    - key 里带 ``run_id``（每轮对话生成一次），所以跨轮次不会误判「用户就是想再加一件」；
-    - 缓存是**进程内**的。多 worker 部署时，重试若落到另一个进程会重新执行一次；
-      因此这是「降低概率」而不是「分布式事务级保证」。真要强保证需要下游支持幂等键。
+只缓存成功结果（失败多为瞬时故障，应当真正重试）；key 带 `run_id`，跨轮次不会误判「用户就是想再加一件」。
+缓存是进程内的，多 worker 重试落到别的进程会再执行一次、只降低概率；强保证需要下游支持幂等键。
 """
 
 import hashlib
@@ -36,14 +22,7 @@ _CACHE: Dict[str, Tuple[float, str]] = {}
 
 
 def _fingerprint(tool: str, args: Dict[str, Any]) -> str:
-    """把「工具名 + 参数」压成一个稳定指纹。
-
-    Args:
-        args: 工具参数（应只包含模型可见参数，不含注入的状态）。
-
-    Returns:
-        十六进制摘要；参数顺序不同但语义相同时指纹一致。
-    """
+    """把「工具名 + 参数」压成稳定指纹，参数顺序不同但语义相同时指纹一致。"""
     try:
         raw = json.dumps(args, ensure_ascii=False, sort_keys=True, default=str)
     except Exception:
@@ -52,19 +31,14 @@ def _fingerprint(tool: str, args: Dict[str, Any]) -> str:
 
 
 def _key(run_id: str, tool: str, args: Dict[str, Any]) -> str:
-    """拼接缓存 key。
-
-    Returns:
-        缓存 key；``run_id`` 为空时返回空串（表示不做去重）。
-    """
+    """拼接缓存 key，`run_id` 为空时返回空串表示不做去重。"""
     if not run_id:
         return ""
     return f"{run_id}:{_fingerprint(tool, args)}"
 
 
 def _sweep(now: float) -> None:
-    """清理过期条目，必要时整体清空。
-    """
+    """清理过期条目，容量仍超限时整体清空。"""
     expired = [k for k, (ts, _) in _CACHE.items() if now - ts > _TTL_SECONDS]
     for key in expired:
         _CACHE.pop(key, None)
@@ -74,14 +48,7 @@ def _sweep(now: float) -> None:
 
 
 def get(run_id: str, tool: str, args: Dict[str, Any]) -> Optional[str]:
-    """查询本轮是否已成功执行过同一操作。
-
-    Args:
-        run_id: 本轮对话标识（来自图状态）。
-
-    Returns:
-        上次的成功结果文本；未执行过或已过期时返回 None。
-    """
+    """查询本轮是否已成功执行过同一操作，未执行过或已过期时返回 None。"""
     key = _key(run_id, tool, args)
     if not key:
         return None
@@ -96,11 +63,7 @@ def get(run_id: str, tool: str, args: Dict[str, Any]) -> Optional[str]:
 
 
 def put(run_id: str, tool: str, args: Dict[str, Any], result: str) -> None:
-    """记录一次成功执行。
-
-    Args:
-        result: 返回给模型的结果文本（命中时原样重放，保证模型看到一致的信息）。
-    """
+    """记录一次成功执行；`result` 命中时会原样重放给模型，保证模型看到一致的信息。"""
     key = _key(run_id, tool, args)
     if not key:
         return
@@ -111,6 +74,5 @@ def put(run_id: str, tool: str, args: Dict[str, Any], result: str) -> None:
 
 
 def clear() -> None:
-    """清空缓存（仅供测试与排障使用）。
-    """
+    """清空缓存（仅供测试与排障使用）。"""
     _CACHE.clear()

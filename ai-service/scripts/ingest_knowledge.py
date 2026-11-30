@@ -1,9 +1,7 @@
-"""知识库导入命令行工具。
+"""知识库导入命令行工具：把 `app/knowledge` 或指定目录 / 单文件的语料导入 PostgreSQL(pgvector)。
 
-把 ``app/knowledge``（或指定目录 / 单个文件）的语料解析、切分、向量化后写入
-PostgreSQL(pgvector)。支持增量导入、强制重导、全量重建与规模查看。
-
-退出码：0 成功 / 1 部分文件失败 / 2 参数或环境错误（便于 CI 与运维脚本判断）。
+流程为解析、切分、向量化，支持增量导入、强制重导、全量重建与规模查看；
+退出码：0 成功 / 1 部分文件失败 / 2 参数或环境错误，便于 CI 与运维脚本判断。
 """
 
 import argparse
@@ -23,14 +21,7 @@ from app.logging_setup import setup_logging  # noqa: E402
 
 
 def _parse_args() -> argparse.Namespace:
-    """解析命令行参数。
-
-    Returns:
-        argparse 命名空间。
-
-    Raises:
-        SystemExit: 参数非法时由 argparse 抛出。
-    """
+    """解析命令行参数"""
     parser = argparse.ArgumentParser(description="知识库导入（md/pdf/docx/doc → pgvector）")
     parser.add_argument("--full", action="store_true", help="清空知识库后全量重建")
     parser.add_argument("--force", action="store_true", help="忽略内容哈希，全部重新向量化")
@@ -42,11 +33,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 async def main() -> int:
-    """脚本主流程。
-
-    Returns:
-        进程退出码：0 全部成功 / 1 有文件导入失败 / 2 参数或环境错误。
-    """
+    """脚本主流程，返回进程退出码：0 全部成功 / 1 有文件导入失败 / 2 参数或环境错误"""
     args = _parse_args()
     setup_logging()
 
@@ -98,7 +85,7 @@ async def main() -> int:
             print(f"[失败] {failure['file']}：{failure['reason']}")
         print(f"知识库当前：文档 {summary['totalDocuments']} 篇 / 片段 {summary['totalChunks']} 条")
 
-        # 主动构建一次 BM25 索引：既验证 jieba 是否可用，也让运维立刻看到索引规模。
+        # 主动构建一次 BM25 索引，顺带验证 jieba 可用并暴露索引规模
         index = await lexicon.get_index()
         if index is None or index.total == 0:
             print("[警告] BM25 关键词索引为空，混合检索将只有向量通道生效（检查 jieba 是否安装）")

@@ -1,7 +1,6 @@
-"""服务入口：FastAPI 应用装配与生命周期管理。
+"""服务入口，负责 FastAPI 应用装配与生命周期管理。
 
-启动约定：所有初始化都「失败可降级」，只有「能启动但功能不完整」的情况（MOCK 模式、
-RAG 缺 Embedding）会在启动日志里显式告警，避免被误当成代码 bug。
+初始化一律「失败可降级」，仅 MOCK 模式、RAG 缺 Embedding 这类「能启动但功能不完整」的情况在启动日志显式告警。
 """
 
 import asyncio
@@ -14,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-# 直接执行本文件时 sys.path[0] 是 app/，找不到 `app.xxx` 包；补上项目根目录让两种启动方式一致。
+# 直接执行本文件时 sys.path[0] 是 app/，补上项目根目录让两种启动方式一致。
 _PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PACKAGE_ROOT not in sys.path:
     sys.path.insert(0, _PACKAGE_ROOT)
@@ -32,24 +31,20 @@ from app.recommend import router as recommend_router
 from app.review import router as review_router
 from app.schemas import fail
 
-# 必须在创建 app 之前配置，保证 import 阶段之后的所有输出都带统一格式。
+# 必须在创建 app 之前调用，保证之后所有日志输出格式统一。
 setup_logging()
 logger = logging.getLogger("ai-service")
 
 
 async def _register_after_ready() -> None:
-    """等 uvicorn 真正监听端口后再注册 Nacos。
-
-    lifespan startup 阶段端口尚未开始监听，此时回连自检必然失败，会把 127.0.0.1
-    注册出去，网关跨容器访问不到。
-    """
+    """等 uvicorn 监听端口后再注册 Nacos，否则自检失败会把回环地址注册出去"""
     await asyncio.sleep(1.5)
     await asyncio.to_thread(nacos_client.register)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用启动 / 停机钩子：启动按「被依赖者在前」初始化，停机严格逆序释放。"""
+    """应用启动 / 停机钩子：启动按「被依赖者在前」初始化，停机严格逆序释放"""
     if settings.RAG_ENABLED and not settings.embedding_enabled:
         logger.warning(
             "RAG_ENABLED=true 但未配置 Embedding（EMBEDDING_API_KEY / EMBEDDING_MODEL），"
@@ -63,8 +58,7 @@ async def lifespan(app: FastAPI):
     await pg_store.init()
     await ext_store.init()
     await kb_store.init()
-    # 模型解析依赖 ext_store 的连接池，必须放在它之后；预热后启动日志就能看出
-    # 「实际在用哪个模型 / 是不是回落到了 .env」。
+    # 模型解析依赖 ext_store 的连接池，必须放在它之后；预热后启动日志可见实际生效模型。
     await model_registry.prime()
     if settings.is_mock:
         logger.warning(
@@ -75,7 +69,7 @@ async def lifespan(app: FastAPI):
         )
     if settings.RAG_ENABLED and settings.embedding_enabled:
         logger.info("知识库规模: %s", await kb_store.stats())
-    # Nacos 注册放后台任务：lifespan 阶段 uvicorn 还没监听端口，注册前自检会失败。
+    # Nacos 注册放后台任务：lifespan 阶段 uvicorn 尚未监听端口，注册前自检会失败。
     register_task = asyncio.create_task(_register_after_ready())
     logger.info("ai-service 启动完成: %s @ %s:%s（mock=%s, rag开关=%s, embedding=%s, deploy=%s）",
                 settings.AI_SERVICE_NAME, settings.AI_SERVICE_HOST,
@@ -110,10 +104,7 @@ app.include_router(recommend_router)
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
-    """把框架级参数校验错误改写成统一业务报文。
-
-    FastAPI 默认返回 422 + 英文错误数组，而前端只认 HTTP 200 + ``{code,msg,data}``。
-    """
+    """把框架级参数校验错误改写成统一业务报文，前端只认 HTTP 200 与 `{code,msg,data}`"""
     logger.warning("参数校验失败: %s %s -> %s", request.method, request.url.path, exc.errors())
     return JSONResponse(status_code=200, content=fail(400, "参数错误"))
 
@@ -121,6 +112,5 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 if __name__ == "__main__":
     import uvicorn
 
-    # host 用监听地址 AI_SERVICE_HOST，不要用注册给 Nacos 的 AI_SERVICE_IP：
-    # 后者留空时是探测出来的，拿去绑定会因本机没有那张网卡而启动失败。
+    # 绑定用监听地址 AI_SERVICE_HOST，不要用注册给 Nacos 的 AI_SERVICE_IP（留空时为探测值，绑定会失败）。
     uvicorn.run(app, host=settings.AI_SERVICE_HOST, port=settings.AI_SERVICE_PORT)

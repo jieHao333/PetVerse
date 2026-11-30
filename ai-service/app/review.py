@@ -1,7 +1,6 @@
-"""商品评论摘要接口。
+"""商品评论摘要接口，暴露 `POST /ai/shop/review/summary` 供商城页面生成口碑摘要。
 
-暴露 ``POST /ai/shop/review/summary``，把「按商品 ID 生成口碑摘要」的能力提供给
-商城页面。业务逻辑（拉评论、LLM 摘要、缓存）在 ``app.graph.review_graph``，本文件只做协议。
+业务逻辑（拉评论、LLM 摘要、缓存）在 `app.graph.review_graph`，本文件只做协议。
 """
 
 import logging
@@ -30,15 +29,9 @@ async def review_summary(
     req: ReviewSummaryRequest,
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
 ):
-    """生成指定商品的口碑摘要。
+    """生成指定商品的口碑摘要，未登录返回 401、内部异常返回 500。
 
     评论本身是公开数据，但仍要求登录：摘要调用会产生 LLM 成本，需要可追溯的调用者。
-
-    Args:
-        req: 请求体（含 ``productId``）。
-
-    Returns:
-        ``ok(ReviewSummary)``；未登录返回 401，内部异常返回 500 通用提示。
     """
     if not x_user_id:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))

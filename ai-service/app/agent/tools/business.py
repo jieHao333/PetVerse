@@ -1,14 +1,7 @@
-"""业务数据查询工具（function calling）。
+"""业务数据查询工具：把用户真实数据包装成模型可自主调用的能力，回答「我的订单到哪了」这类查库问题。
 
-把「用户真实数据」包装成模型可自主调用的工具，让对话能回答「我的订单到哪了」
-「我家猫的疫苗记录」这类需要查库的问题，而不是让模型凭空编造。
-
-从 ``app/tools.py`` 迁移而来，**工具签名与 docstring 一字未改**——docstring 就是模型的
-工具描述（``parse_docstring=True`` 会解析它生成参数 schema），改写会直接改变模型
-「什么时候该调这个工具」的判断。分组只是为了按业务域开关，不影响工具本身。
-
-安全边界：所有工具都闭包捕获 ``user_id``，因此模型无法通过参数指定「查谁的」数据——
-越权查询在工具签名层面就不存在。
+所有工具都闭包捕获 `user_id`，模型无法通过参数指定「查谁的」数据，越权在签名层面就不存在。
+工具 docstring 即模型可见的工具描述（`parse_docstring=True` 会据此生成参数 schema），改写会改变调用判断。
 """
 
 import json
@@ -22,8 +15,7 @@ from app.clients import biz
 
 logger = logging.getLogger(__name__)
 
-# 工具返回值长度上限：超长会挤爆上下文并推高 token 成本，列表按条目裁剪而不是粗暴截断字符串，
-# 保证 JSON 结构完整、模型仍能解析。
+# 工具返回值上限：超长会挤爆上下文并推高 token 成本，列表按条目裁剪以保证 JSON 结构完整。
 _RESULT_MAX_CHARS = 2000
 _HOT_POSTS_LIMIT = 6
 _PRODUCT_SEARCH_LIMIT = 8
@@ -32,14 +24,10 @@ _PRODUCT_REVIEW_LIMIT = 50
 
 
 def _dumps(data: object) -> str:
-    """把工具结果序列化为 JSON 文本，并按上限裁剪。
+    """把工具结果序列化为 JSON 文本并按上限裁剪。
 
-    Args:
-        data: 业务接口返回的数据（通常是 dict / list）。
-
-    Returns:
-        JSON 字符串；超长时优先按列表条目裁剪，无法裁剪则截断并标注「已截断」。
-        序列化失败时退化为 ``str(data)``，保证工具总能返回可读文本。
+    超长时优先按列表条目裁剪（保留完整条目比截断字符更利于模型理解），无法裁剪则截断并标注「已截断」；
+    序列化失败退化为 `str(data)`，保证工具总能返回可读文本。
     """
     try:
         text = json.dumps(data, ensure_ascii=False, default=str)
@@ -61,9 +49,8 @@ def _dumps(data: object) -> str:
     return text[:_RESULT_MAX_CHARS] + "…(已截断)"
 
 
-# 商品对普通用户的可见/可购买口径。下游 /shop/product/page 已过滤「上架 + 店铺营业」，
-# 但**不保证有库存**，也会回传 merchantId、店铺撤销状态等内部字段。工具层再收一次口：
-# 只把「用户真能加购」的商品和「用户真会看到」的字段交给模型。
+# 商品对普通用户的可见 / 可购买口径：下游只过滤「上架 + 店铺营业」，不保证有库存，也会回传内部字段，
+# 工具层再收一次口，只把「用户真能加购」的商品和「用户真会看到」的字段交给模型。
 _PRODUCT_FIELDS = ("id", "name", "price", "stock", "shopName", "categoryName", "imageUrl")
 _PRODUCT_DESC_CHARS = 80
 _POST_FIELDS = ("id", "title", "category", "authorNickname", "likeCount", "createTime")
@@ -73,14 +60,7 @@ _POST_CONTENT_CHARS = 200
 def _purchasable(item: dict) -> bool:
     """判断商品对当前用户是否「可见且可购买」。
 
-    Args:
-        item: 商品记录（``ProductVO`` 的字典形式）。
-
-    Returns:
-        True 表示上架、有库存、店铺正常营业。
-
-    ``status`` 与 ``stock`` 是购买的硬前提，缺失或非法即视为不可购买；
-    店铺字段缺失时不做拦截，避免误杀老接口数据。
+    `status` 与 `stock` 是购买的硬前提，缺失或非法即视为不可购买；店铺字段缺失时不做拦截，避免误杀老数据。
     """
     try:
         if int(item.get("status")) != 1:      # 0-下架 1-上架
@@ -100,11 +80,7 @@ def _purchasable(item: dict) -> bool:
 
 
 def _project_product(item: dict) -> dict:
-    """裁掉商品里用户不该看到 / 模型用不上的字段。
-
-    Returns:
-        只保留购买决策所需字段的新字典（描述截断到 80 字）。
-    """
+    """裁掉商品里用户不该看到 / 模型用不上的字段，描述截断到 80 字。"""
     projected = {key: item.get(key) for key in _PRODUCT_FIELDS if item.get(key) is not None}
     desc = str(item.get("description") or "").strip()
     if desc:
@@ -113,11 +89,7 @@ def _project_product(item: dict) -> dict:
 
 
 def _project_post(item: dict) -> dict:
-    """裁剪动态字段：去掉 userId / visibility / 媒体列表等内部或非必要信息。
-
-    Returns:
-        只保留浏览与互动所需字段的新字典（正文截断到 200 字）。
-    """
+    """裁剪动态字段：去掉 userId / visibility / 媒体列表等内部或非必要信息，正文截断到 200 字。"""
     projected = {key: item.get(key) for key in _POST_FIELDS if item.get(key) is not None}
     content = str(item.get("content") or "").strip()
     if content:
@@ -126,14 +98,7 @@ def _project_post(item: dict) -> dict:
 
 
 def build_pet_tools(user_id: int) -> List[BaseTool]:
-    """构造宠物档案类工具。
-
-    Args:
-        user_id: 当前登录用户 ID（闭包捕获，模型不可更改）。
-
-    Returns:
-        工具列表。
-    """
+    """构造宠物档案类工具，`user_id` 由闭包捕获、模型不可更改。"""
 
     @tool(parse_docstring=True)
     async def get_my_pets() -> str:
@@ -147,14 +112,7 @@ def build_pet_tools(user_id: int) -> List[BaseTool]:
 
 
 def build_shop_tools(user_id: int) -> List[BaseTool]:
-    """构造商城类工具（订单 / 购物车 / 商品检索 / 商品口碑）。
-
-    Args:
-        user_id: 当前登录用户 ID（闭包捕获，模型不可更改）。
-
-    Returns:
-        工具列表，顺序即提示词中的出现顺序。
-    """
+    """构造商城类工具（订单 / 购物车 / 商品检索 / 商品口碑），返回顺序即提示词中的出现顺序。"""
 
     @tool(parse_docstring=True)
     async def get_my_orders() -> str:
@@ -204,14 +162,7 @@ def build_shop_tools(user_id: int) -> List[BaseTool]:
 
 
 def build_community_tools(user_id: int) -> List[BaseTool]:
-    """构造社区类工具。
-
-    Args:
-        user_id: 当前登录用户 ID（用于社区侧的可见性判定）。
-
-    Returns:
-        工具列表。
-    """
+    """构造社区类工具，`user_id` 用于社区侧的可见性判定。"""
 
     @tool(parse_docstring=True)
     async def get_hot_posts() -> str:
@@ -227,11 +178,7 @@ def build_community_tools(user_id: int) -> List[BaseTool]:
 
 
 def build_profile_tools(user_id: int) -> List[BaseTool]:
-    """构造养护画像类工具（数据中台）。
-
-    Returns:
-        工具列表。
-    """
+    """构造养护画像类工具（数据中台）。"""
 
     @tool(parse_docstring=True)
     async def get_my_profile() -> str:

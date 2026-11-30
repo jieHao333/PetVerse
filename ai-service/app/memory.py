@@ -1,11 +1,7 @@
 """Redis 接入层（热缓存 + 并发计数）。
 
-为「结果热缓存」与「单用户并发计数」提供最小可用的 Redis 封装。所有方法都遵守
-**故障即降级**：连接异常时读返回 None / 写静默失败，让上层逻辑退化为「缓存未命中」或
-「改用进程内计数」，绝不把 Redis 故障放大成用户可见错误。
-
-注意区分：本模块是 **Redis**；``app.memstore`` 才是 LangGraph 的长期记忆
-（PostgreSQL 向量存储），两者都叫 memory 相关但互不相干。
+所有方法故障即降级：读返回 None、写静默失败，让上层退化为「缓存未命中」或「进程内计数」。
+注意本模块是 Redis；`app.memstore` 才是 LangGraph 长期记忆（PostgreSQL），两者互不相干。
 """
 
 import json
@@ -24,10 +20,7 @@ _client: Optional[aredis.Redis] = None
 
 
 def init() -> None:
-    """创建 Redis 连接池与客户端（惰性连接，不会在此时发起网络请求）。
-
-    同步函数：``redis.asyncio`` 的池构造不涉及 IO，放在启动钩子里直接调用即可。
-    """
+    """创建 Redis 连接池与客户端（惰性连接，此时不发起网络请求）。"""
     global _pool, _client
     _pool = aredis.ConnectionPool(
         host=settings.REDIS_HOST,
@@ -46,13 +39,7 @@ def init() -> None:
 
 
 async def check_connection() -> bool:
-    """启动期连通性自检。
-
-    只做探测、不阻断启动——Redis 不可用时缓存与并发计数降级，对话主链路仍然可用。
-
-    Returns:
-        True 表示 PING 成功；False 表示未初始化或连接/认证失败。
-    """
+    """启动期连通性自检：只探测不阻断，失败时缓存与并发计数降级。"""
     if _client is None:
         logger.error("Redis 未初始化，结果缓存与并发计数将降级")
         return False
@@ -62,8 +49,7 @@ async def check_connection() -> bool:
                     settings.REDIS_HOST, settings.REDIS_PORT, settings.REDIS_DB)
         return True
     except AuthenticationError:
-        # 认证失败最常见的原因是「服务端没设密码，客户端却配了空串以外的值」，
-        # 这里把排查方向直接写进日志，省掉翻文档的时间。
+        # 认证失败常见于「服务端未设密码、客户端却配了非空值」，排查方向直接写进日志。
         logger.error(
             "Redis 认证失败：Python 侧配置了 REDIS_PASSWORD，但 Redis 未启用密码或密码不一致。"
             "服务器 Redis 没有密码时请将 ai-service/.env 的 REDIS_PASSWORD 留空；"
@@ -79,8 +65,7 @@ async def check_connection() -> bool:
 
 
 async def close() -> None:
-    """关闭客户端与连接池；异常仅记日志。
-    """
+    """关闭客户端与连接池，异常仅记日志。"""
     global _pool, _client
     if _client is not None:
         try:
@@ -97,11 +82,7 @@ async def close() -> None:
 
 
 async def cache_get(key: str) -> Optional[dict]:
-    """读取 JSON 缓存。
-
-    Returns:
-        反序列化后的字典；键不存在、未初始化或解析失败时返回 None（对上层等价于「未命中」）。
-    """
+    """读取 JSON 缓存，键不存在、未初始化或解析失败时返回 None（等价于未命中）。"""
     if _client is None:
         return None
     try:
@@ -113,12 +94,7 @@ async def cache_get(key: str) -> Optional[dict]:
 
 
 async def cache_set(key: str, value: dict, ttl: int) -> None:
-    """写入 JSON 缓存。
-
-    Args:
-        value: 可 JSON 序列化的字典。
-        ttl: 过期秒数；``<= 0`` 视为不缓存（避免写入永不失效的脏数据）。
-    """
+    """写入 JSON 缓存，`ttl <= 0` 视为不缓存，避免写出永不失效的脏数据。"""
     if _client is None or ttl <= 0:
         return
     try:
@@ -128,8 +104,7 @@ async def cache_set(key: str, value: dict, ttl: int) -> None:
 
 
 async def cache_delete(key: str) -> None:
-    """删除缓存键（不存在时静默通过）。
-    """
+    """删除缓存键，不存在时静默通过。"""
     if _client is None:
         return
     try:
@@ -139,29 +114,14 @@ async def cache_delete(key: str) -> None:
 
 
 def available() -> bool:
-    """Redis 客户端是否已初始化（仅代表「配置了就绪」，不代表当前网络可达）。
-
-    Returns:
-        True 表示可以尝试使用 Redis。
-    """
+    """Redis 客户端是否已初始化；仅代表配置就绪，不代表当前网络可达。"""
     return _client is not None
 
 
 async def eval_script(script: str, key: str, *args) -> Optional[int]:
-    """原子执行一段 Lua 脚本。
+    """原子执行一段 Lua 脚本；并发计数的读-改-写必须原子，否则高并发下会超卖名额。
 
-    并发计数的「读-改-写」必须原子化，否则高并发下会超卖名额；用 Lua 而非事务，
-    是因为这里只需单键原子操作，Lua 一次往返即可完成。
-
-    Args:
-        key: 作为 ``KEYS[1]`` 传入的键。
-        *args: 依次作为 ``ARGV[1..n]`` 传入（统一转成字符串给 Redis）。
-
-    Returns:
-        脚本返回值的整数形式；未初始化时返回 None。
-
-    Raises:
-        Exception: 透传 Redis 异常，由调用方决定是否降级（``limits`` 会捕获）。
+    `key` 作为 `KEYS[1]`、`*args` 依次作为 `ARGV` 传入，返回整数结果；异常透传给调用方降级。
     """
     if _client is None:
         return None
@@ -170,14 +130,7 @@ async def eval_script(script: str, key: str, *args) -> Optional[int]:
 
 
 async def get_int(key: str) -> Optional[int]:
-    """读取整数计数。
-
-    Returns:
-        计数值；键不存在或未初始化时返回 None（调用方需区分「0」与「不知道」）。
-
-    Raises:
-        Exception: 透传 Redis 异常（``limits.is_busy`` 会捕获并降级到进程内计数）。
-    """
+    """读取整数计数；键不存在或未初始化时返回 None，调用方需区分「0」与「不知道」，异常透传降级。"""
     if _client is None:
         return None
     raw = await _client.get(key)

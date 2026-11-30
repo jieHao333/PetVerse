@@ -1,16 +1,7 @@
 """知识检索工具：把 RAG 混合检索包装成模型可自主调用的能力。
 
-模型决定「要查什么」之后，这里负责把问句变成可检索的自包含问句、走混合检索、
-按全局序号格式化片段，并把结构化命中结果通过 ``artifact`` 回传给图（用于 SSE 引用面板）。
-
-为什么用 ``content_and_artifact``：
-    模型只需要看格式化后的文本（带 ``[n]`` 编号），而服务端还需要原始命中（docId / 分数 /
-    摘要）来渲染前端引用面板。artifact 是 LangChain 官方提供的「内容给模型、附件给程序」
-    通道，避免把 JSON 元数据塞进 Prompt 白烧 token。
-
-引用编号为什么在这里分配：
-    模型可能连续检索多次，若每次从 [1] 重新编号，前端面板的序号会与答案里的标注错位。
-    工具从 ``InjectedState`` 读出已累积的引用条数，按全局偏移继续编号，编号在整轮内唯一。
+先把问句改写成自包含问句再检索，按全局序号格式化片段，结构化命中经 `artifact` 回传给图供引用面板。
+用 `content_and_artifact` 可避免把 JSON 元数据塞进 Prompt 白烧 token；序号按已累积条数做全局偏移。
 """
 
 import logging
@@ -35,11 +26,7 @@ _EMPTY_RESULT = "（知识库未检索到与该问题相关的内容。请如实
 
 
 def _needs_rewrite(query: str) -> bool:
-    """判断问句是否需要先改写再检索。
-
-    Returns:
-        True 表示过短或含指代/追问信号，需要结合上下文补全。
-    """
+    """判断问句是否需要先改写：过短或含指代 / 追问信号时为 True。"""
     q = query.strip()
     if len(q) <= settings.RAG_REWRITE_MIN_CHARS:
         return True
@@ -47,14 +34,7 @@ def _needs_rewrite(query: str) -> bool:
 
 
 def _recent_dialogue(state: Dict[str, Any], limit: int = 4) -> str:
-    """抽取最近几轮对话作为改写上下文。
-
-    Args:
-        state: 图状态（读 ``messages``）。
-
-    Returns:
-        形如「用户：…\\n助手：…」的文本；无历史时为空串。
-    """
+    """抽取最近几轮对话作为改写上下文，无历史时返回空串。"""
     messages = [m for m in (state.get("messages") or [])
                 if isinstance(m, (HumanMessage, AIMessage))]
     # 末尾的 HumanMessage 就是本轮问题本身，不能当「历史」喂给改写器。
@@ -71,14 +51,7 @@ def _recent_dialogue(state: Dict[str, Any], limit: int = 4) -> str:
 
 
 async def _rewrite_query(query: str, state: Dict[str, Any]) -> Tuple[str, List[str]]:
-    """把多轮追问改写成可独立检索的完整问句。
-
-    Args:
-        query: 模型传入的检索问句（可能是「那它呢」这类指代句）。
-
-    Returns:
-        ``(检索用问句, 物种列表)``；无需改写或改写失败时返回原句与空物种。
-    """
+    """把多轮追问改写成可独立检索的完整问句，返回 `(检索用问句, 物种列表)`，无需改写或失败时返回原句。"""
     if not settings.RAG_QUERY_REWRITE or settings.is_mock or not _needs_rewrite(query):
         return query, []
     context = _recent_dialogue(state)
@@ -104,14 +77,7 @@ async def _rewrite_query(query: str, state: Dict[str, Any]) -> Tuple[str, List[s
 
 
 def _species_of(state: Dict[str, Any], species: str) -> List[str]:
-    """决定本轮检索的物种过滤条件。
-
-    Args:
-        state: 图状态（读 ``pet.species``）。
-        species: 模型显式传入的物种（可为空）。
-
-    Returns:
-        物种列表，优先级：模型参数 > 宠物档案。
+    """决定本轮检索的物种过滤条件，优先级：模型参数 > 宠物档案。
 
     模型显式指定优先：用户问「狗能不能吃这个」时，即便档案里养的是猫，也应按狗过滤。
     """
@@ -136,12 +102,10 @@ async def search_pet_knowledge(query: str, state: Annotated[dict, InjectedState]
         query: 检索问句，尽量保留用户原话中的关键实体（物种、症状、年龄阶段、具体场景）。
         species: 可选的物种限定，只填「猫」或「狗」；不确定时留空，系统按宠物档案自动过滤。
     """
-    # 延迟 import 避免模块循环：检索链路依赖 kb.store → pg_store，启动期不需要加载。
     rewritten, species_from_query = await _rewrite_query(query, state)
     target_species = species_from_query or _species_of(state, species)
 
-    # 检索失败直接向上抛（RagUnavailable）：知识问答宁可整轮明确失败，
-    # 也不要让模型拿着「检索失败」继续编答案。
+    # 检索失败直接向上抛：知识问答宁可整轮明确失败，也不要让模型拿着「检索失败」继续编答案。
     hits = await kb_search.retrieve(rewritten, pet_species=target_species)
     if not hits:
         logger.info("知识检索无命中: query=%r species=%s", rewritten, target_species)

@@ -1,14 +1,8 @@
 """AI 扩展管理接口（管理员限定）：MCP 服务、Skill 技能与模型供应商的增删改查。
 
-为后台「AI 扩展管理」页提供三类配置的维护能力——MCP 服务（远程工具来源，存 PostgreSQL）、
-Skill（标准 ``skills/<name>/SKILL.md`` 技能包，存磁盘）、模型供应商（协议 / 地址 / Key /
-模型清单，存 PostgreSQL）。写操作成功后立即失效运行时缓存
-（``app.agent.extensions.invalidate`` / ``app.model_registry.invalidate``），下一轮对话即生效。
-Skill 按技能名（hyphen-case）操作，运行时以「元数据目录常驻 + load_skill 按需取正文」的
-渐进式披露装配；模型以「供应商 + 模型」两级组织，全局只有一个当前生效模型。
-
-鉴权说明：与知识库管理同一套双通道——网关注入的 ``X-User-Role: ADMIN`` 为主，
-``X-Kb-Admin`` + ``KB_ADMIN_TOKEN`` 为直连运维备选（见 app.admin_auth）。
+MCP 与模型供应商存 PostgreSQL，Skill 是磁盘上的技能包；写操作成功后立即失效运行时缓存
+（`extensions.invalidate` / `model_registry.invalidate`），下一轮对话生效。
+管理员身份取网关注入的 `X-User-Role: ADMIN`，`X-Kb-Admin` + `KB_ADMIN_TOKEN` 是直连运维备选。
 """
 
 import asyncio
@@ -49,14 +43,7 @@ _MAX_MODELS = 20
 
 
 def _validate_mcp(data: McpServerUpsert) -> Optional[str]:
-    """校验 MCP 配置的字段组合约束。
-
-    Args:
-        data: 已通过 pydantic 基础校验的请求体。
-
-    Returns:
-        None 表示合法；否则返回可直接展示给管理员的错误说明。
-    """
+    """校验 MCP 配置的字段组合约束，返回可直接展示的错误说明；合法时返回 None"""
     if not data.name.strip():
         return "服务名称不能为空"
     if data.transport in ("streamable_http", "sse"):
@@ -78,7 +65,7 @@ def _validate_mcp(data: McpServerUpsert) -> Optional[str]:
 
 
 def _mcp_payload(data: McpServerUpsert) -> dict:
-    """请求体 → 存储层字典（名称去首尾空白，其余原样）。"""
+    """请求体 → 存储层字典（名称去首尾空白，其余原样）"""
     return {
         "name": data.name.strip(),
         "transport": data.transport,
@@ -93,7 +80,7 @@ def _mcp_payload(data: McpServerUpsert) -> dict:
 
 
 def _skill_payload(data: SkillUpsert) -> dict:
-    """请求体 → 存储层字典。"""
+    """请求体 → 存储层字典"""
     return {
         "name": data.name.strip(),
         "description": data.description.strip(),
@@ -102,7 +89,7 @@ def _skill_payload(data: SkillUpsert) -> dict:
     }
 
 
-# ---------------- MCP 服务 ----------------
+# MCP 服务
 
 
 @router.get("/mcp/servers")
@@ -111,11 +98,7 @@ async def list_mcp_servers(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """全部 MCP 服务配置（含停用项，按创建先后排序）。
-
-    Returns:
-        ``ok({items: [...]})``；非管理员返回 403。
-    """
+    """全部 MCP 服务配置（含停用项，按创建先后排序）；非管理员返回 403"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -134,14 +117,7 @@ async def create_mcp_server(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """新增 MCP 服务。
-
-    Args:
-        data: 服务配置（传输协议 + 地址 / 命令 + 可选鉴权信息）。
-
-    Returns:
-        ``ok(创建后的配置)``；参数不合法 400，名称重复 409。
-    """
+    """新增 MCP 服务；参数不合法 400，名称重复 409，成功后失效运行时缓存"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -168,11 +144,7 @@ async def update_mcp_server(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """整体更新 MCP 服务配置（启停开关也走这里，提交完整配置）。
-
-    Returns:
-        ``ok(更新后的配置)``；不存在 404，名称重复 409。
-    """
+    """整体更新 MCP 服务配置（启停开关也走这里，提交完整配置）；不存在 404，名称重复 409"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -201,11 +173,7 @@ async def delete_mcp_server(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """删除 MCP 服务（下一轮对话起模型不再看见其工具）。
-
-    Returns:
-        ``ok({"id": server_id})``；不存在 404。
-    """
+    """删除 MCP 服务（下一轮对话起模型不再看见其工具）；不存在 404"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -230,8 +198,7 @@ async def test_mcp_server(
 ):
     """测试 MCP 服务连通性：即时连接一次并列出其暴露的工具（停用中的服务也可测试）。
 
-    Returns:
-        ``ok({toolCount, tools: [{name, description}]})``；连接失败 400 并附原因。
+    连接失败返回 400 并附原因。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
@@ -256,7 +223,7 @@ async def test_mcp_server(
     return JSONResponse(status_code=200, content=ok({"toolCount": len(tools), "tools": tools}))
 
 
-# ---------------- Skill 技能（标准 SKILL.md 包，按技能名操作） ----------------
+# Skill 技能（标准 SKILL.md 包，按技能名操作）
 
 
 @router.get("/skills")
@@ -265,11 +232,7 @@ async def list_skills(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """全部技能包（含停用项与正文，按名称排序）。
-
-    Returns:
-        ``ok({items: [{name, description, enabled, content, bodyLines, resources, updateTime}]})``。
-    """
+    """全部技能包（含停用项与正文，按名称排序）"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -288,14 +251,7 @@ async def create_skill(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """新增技能包（写 ``skills/<name>/SKILL.md``）。
-
-    Args:
-        data: 技能配置（name / description / content / enabled）。
-
-    Returns:
-        ``ok(创建后的技能)``；格式非法或重名 400。
-    """
+    """新增技能包（写 `skills/<name>/SKILL.md`）；格式非法或重名 400"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -319,11 +275,7 @@ async def update_skill(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """整体更新技能包（启停开关也走这里；改名时迁移目录）。
-
-    Returns:
-        ``ok(更新后的技能)``；不存在 404，格式非法或新名占用 400。
-    """
+    """整体更新技能包（启停开关也走这里，改名时迁移目录）；不存在 404，格式非法或新名占用 400"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -349,11 +301,7 @@ async def delete_skill(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """删除技能包（整目录，下一轮对话起不再出现在技能目录）。
-
-    Returns:
-        ``ok({"name": name})``；不存在 404。
-    """
+    """删除技能包整目录，下一轮对话起不再出现在技能目录；不存在 404"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -371,19 +319,13 @@ async def delete_skill(
     return JSONResponse(status_code=200, content=ok({"name": name}))
 
 
-# ---------------- 模型供应商（协议 + 地址 + Key + 模型清单，全局一个生效模型） ----------------
+# 模型供应商（协议 + 地址 + Key + 模型清单，全局一个生效模型）
 
 
 def _validate_provider(data: ModelProviderUpsert, existing: Optional[dict] = None) -> Optional[str]:
-    """校验模型供应商配置。
+    """校验模型供应商配置，返回可直接展示的错误说明；合法时返回 None。
 
-    Args:
-        data: 已通过 pydantic 基础校验的请求体。
-        existing: 更新场景下的原配置。``apiKey`` 留空表示「沿用原 Key」，
-            因此只有原配置也没有 Key 时才要求填写。
-
-    Returns:
-        None 表示合法；否则返回可直接展示给管理员的错误说明。
+    `existing` 为更新场景原配置：`apiKey` 留空表示沿用原 Key，仅原配置也没有 Key 时才要求填写。
     """
     if not data.name.strip():
         return "供应商名称不能为空"
@@ -414,13 +356,7 @@ def _validate_provider(data: ModelProviderUpsert, existing: Optional[dict] = Non
 def _provider_payload(data: ModelProviderUpsert, existing: Optional[dict] = None) -> dict:
     """请求体 → 存储层字典。
 
-    Args:
-        data: 请求体。
-        existing: 更新场景下的原配置；``apiKey`` 留空时沿用它（管理页拿到的是脱敏值，
-            不能把掩码当新 Key 写回）。
-
-    Returns:
-        可直接交给 ``ext_store`` 的完整配置。
+    `apiKey` 留空时沿用 `existing` 原值（管理页拿到的是脱敏掩码，不能当新 Key 写回）。
     """
     protocol = data.protocol or model_registry.PROTOCOL_OPENAI
     api_key = (data.apiKey or "").strip()
@@ -447,7 +383,7 @@ def _provider_payload(data: ModelProviderUpsert, existing: Optional[dict] = None
 
 
 def _provider_view(provider: dict) -> dict:
-    """存储层字典 → 接口返回体（去掉 Key 明文，只留尾号掩码）。"""
+    """存储层字典 → 接口返回体（去掉 Key 明文，只留尾号掩码）"""
     return {
         "id": provider["id"],
         "name": provider["name"],
@@ -471,9 +407,7 @@ async def list_model_providers(
 ):
     """全部模型供应商 + 当前生效模型 + 运行时实际生效配置。
 
-    Returns:
-        ``ok({items, active: {providerId, model}, runtime: {source, providerName, model, ...}})``；
-        ``runtime`` 是服务端真正在用的配置（可能因配置失效回落到 .env），用于管理页对照排障。
+    `runtime` 是服务端真正在用的配置（可能因配置失效回落到 .env），用于管理页对照排障。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
@@ -489,8 +423,7 @@ async def list_model_providers(
         "items": [_provider_view(p) for p in items],
         "active": {"providerId": provider_id, "model": model_id},
         "runtime": runtime.describe(),
-        # MOCK_CHAT 是硬开关，优先级高于任何模型配置；管理页要显式提示，否则会误以为
-        # 「配了就生效」而实际仍在返回模拟回复。
+        # MOCK_CHAT 是硬开关，优先级高于任何模型配置；管理页须显式提示，否则会误以为「配了就生效」。
         "mock": bool(settings.MOCK_CHAT),
     }))
 
@@ -502,11 +435,7 @@ async def create_model_provider(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """新增模型供应商（可一次带上多个模型）。
-
-    Returns:
-        ``ok(供应商视图)``；参数不合法 400，名称重复 409。
-    """
+    """新增模型供应商（可一次带上多个模型）；参数不合法 400，名称重复 409"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -536,9 +465,7 @@ async def update_model_provider(
 ):
     """整体更新模型供应商（启停开关也走这里，提交完整配置）。
 
-    Returns:
-        ``ok(供应商视图)``；不存在 404，名称重复 409。当前生效模型若被移出清单，
-        会同时清空生效指针并提示。
+    不存在 404，名称重复 409；当前生效模型若被移出清单或供应商停用，会同时清空生效指针并提示。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
@@ -561,8 +488,7 @@ async def update_model_provider(
         logger.warning("更新模型供应商失败: id=%s", provider_id, exc_info=True)
         return JSONResponse(status_code=200, content=fail(500, _ERROR_MSG))
 
-    # 生效模型被改名 / 移出清单时清掉指针：否则运行时只能回落到 .env，
-    # 管理页却仍显示一个已经不存在的中文名字，排障时会误导。
+    # 生效模型被改名 / 移出清单时清掉指针，否则管理页仍显示已不存在的名字，排障时会误导。
     try:
         active_provider, active_model = await ext_store.get_active_model()
         alive = {m.get("id") for m in (item.get("models") or []) if isinstance(m, dict)}
@@ -586,11 +512,7 @@ async def delete_model_provider(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """删除模型供应商（连带清空生效指针，运行时回落到 .env）。
-
-    Returns:
-        ``ok({"id": provider_id})``；不存在 404。
-    """
+    """删除模型供应商（连带清空生效指针，运行时回落到 .env）；不存在 404"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -613,11 +535,7 @@ async def activate_model(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """切换当前生效模型（下一轮对话立即使用新模型，无需重启）。
-
-    Returns:
-        ``ok({active, runtime})``；供应商不存在 404，未启用或模型不在清单内 400。
-    """
+    """切换当前生效模型（下一轮对话立即使用，无需重启）；供应商不存在 404，未启用或模型不在清单内 400"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:
         return denied
@@ -659,8 +577,7 @@ async def test_model_provider(
 ):
     """测试指定模型的连通性：发一次最小请求，验证地址 / Key / 模型 ID 三者都通。
 
-    Returns:
-        ``ok({model, protocol, latencyMs, reply})``；连接失败 400 并附中文原因。
+    连接失败返回 400 并附中文原因。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="AI 扩展")
     if denied is not None:

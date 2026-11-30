@@ -1,9 +1,4 @@
-"""用户可见文案的「不泄漏管理端信息」测试。
-
-模型切换、供应商、Base URL、API Key、部署参数都属于管理端概念：普通用户只是在用
-AI 对话，服务不可用或走 mock 兜底时，看到的每一句话都不能带这些信息。
-本测试把这条约束固化下来，避免以后改文案时又把管理端口径写回用户侧。
-"""
+"""用户可见文案的「不泄漏管理端信息」测试：mock 兜底与错误提示不得出现部署/供应商口径。"""
 
 import asyncio
 import unittest
@@ -54,10 +49,9 @@ class ChatMessageTest(unittest.TestCase):
 
 
 class ToolErrorLeakTest(unittest.TestCase):
-    """工具异常默认会被 ToolNode 原文回填给模型，模型可能复述给用户。
+    """工具异常默认会被 `ToolNode` 原文回填给模型，模型可能复述给用户。
 
-    ``ToolNode`` 依赖 Pregel 运行时，无法脱离图直接跑；这里测两件事：
-    处理器本身的行为，以及 ``run_tools`` 确实把它挂到了 ToolNode 上。
+    该类依赖 Pregel 运行时、无法脱离图直接跑，故只测处理器行为与 `run_tools` 的装配关系。
     """
 
     def test_internal_detail_is_not_passed_to_model(self):

@@ -1,13 +1,7 @@
-"""AgentLoop 的确定性护栏与上下文工程工具。
+"""AgentLoop 的确定性护栏与上下文工程：医疗/急症识别、是否需要知识依据、历史窗口裁剪。
 
-把「不能交给模型自由发挥」的少数判断收敛到一处——医疗/急症识别、是否需要知识依据、
-历史窗口裁剪。这些判断**不决定流程走向**（走哪条路由由模型决定），只影响两件事：
-提示词的强化措辞、以及送进模型的上下文长度。
-
-设计取舍：为什么不在这里做意图路由？
-    改造前的 ``_rule_intents`` 直接决定走哪条分支，词表一漏就整轮走错。现在词表只用来
-    **补充提示词**（例如「本轮请先检索」），即使判断错了，模型仍可按自己的判断纠正——
-    决策权在模型，词表只做兜底建议。
+这些判断不决定流程走向（走哪条路由由模型决定），只影响提示词措辞与送进模型的上下文长度。
+词表只做兜底建议：改造前的 `_rule_intents` 直接选分支，词表一漏整轮走错；现在判断错了模型仍可自行纠正。
 """
 
 import logging
@@ -39,16 +33,7 @@ _CHITCHAT_WORDS = ["你好", "您好", "hi", "hello", "在吗", "谢谢", "再�
 
 
 def classify_hints(query: str) -> Tuple[bool, bool]:
-    """从用户原句里抽取两类提示信号。
-
-    Args:
-        query: 用户本轮问题原文（可为空，例如只发了图片）。
-
-    Returns:
-        ``(medical, needs_evidence)``：
-        ``medical`` 表示需要追加「及时就医」护栏；``needs_evidence`` 表示问题偏知识/健康，
-        提示词里应引导模型先检索知识库。两者都只是建议，不是路由条件。
-    """
+    """从用户原句里抽取 `(medical, needs_evidence)` 两类提示信号，均为建议而非路由条件。"""
     q = (query or "").lower().strip()
     if not q:
         return False, False
@@ -64,18 +49,10 @@ def classify_hints(query: str) -> Tuple[bool, bool]:
 
 
 def trim_history(messages: Sequence[AnyMessage], limit: int) -> List[AnyMessage]:
-    """截取最近若干条消息作为模型输入。
+    """截取最近若干条消息作为模型输入，`limit <= 0` 表示不裁剪。
 
-    Args:
-        messages: 完整消息流（可能含 AI 的 tool_calls 消息与成组的 ToolMessage）。
-        limit: 最多保留的条数；``<= 0`` 表示不裁剪。
-
-    Returns:
-        裁剪后的消息列表。
-
-    注意：不能简单取 ``messages[-limit:]``——窗口首条若落在 ToolMessage 上，它对应的
-    ``AIMessage(tool_calls=...)`` 就被切掉了，OpenAI 兼容接口会直接报
-    「tool message without preceding tool_calls」。因此这里从窗口头部向前补齐整组调用。
+    不能简单取 `messages[-limit:]`：窗口首条若落在 ToolMessage 上，对应的 `AIMessage(tool_calls=...)`
+    会被切掉，接口直接报「tool message without preceding tool_calls」，因此从头部向前补齐整组调用。
     """
     if not messages:
         return []
@@ -96,15 +73,10 @@ _INTERRUPTED_TOOL_NOTE = "（该工具调用被用户中断，未返回结果。
 
 
 def repair_dangling_tool_calls(messages: Sequence[AnyMessage]) -> List[AnyMessage]:
-    """补齐「有调用、无结果」的工具调用，保证消息序列对接口合法。
+    """补齐「有调用、无结果」的工具调用，返回修复后的新列表（不修改入参）。
 
-    Returns:
-        修复后的新列表（不修改入参）。
-
-    背景：OpenAI 兼容接口要求每个 ``tool_calls`` 都必须有对应 ``tool_call_id`` 的
-    ToolMessage。用户点「停止生成」时，图可能恰好停在「AI 已请求工具、工具还没返回」的
-    中间态，checkpoint 里就会留下半截调用；下一轮直接送给模型会被判 400。
-    这里在**构造模型输入时**做一次幂等修复，比在路由层到处补写更稳。
+    用户点「停止生成」时 checkpoint 会留下半截调用，下一轮直接送模型会被判 400；
+    在构造模型输入时做一次幂等修复，比在路由层到处补写更稳。
     """
     repaired: List[AnyMessage] = []
     index = 0

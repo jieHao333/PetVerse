@@ -1,11 +1,7 @@
-"""长期记忆存储（LangGraph PostgresStore）。
+"""长期记忆存储（LangGraph PostgresStore），按「用户 / 宠物」两级命名空间保存跨会话记忆。
 
-以「用户 / 宠物」两级命名空间保存跨会话的长期记忆条目（偏好、习性、事实），
-并同样提供 Windows 可用的异步包装（线程池代理同步实现）。
-
-命名空间约定（层级固定，靠下标定位，勿随意调整顺序）：
-    ("petverse", "user_mem", "<user_id>")             用户级记忆
-    ("petverse", "pet_mem", "<user_id>", "<pet_id>")  宠物级记忆
+命名空间层级固定、靠下标定位，勿调整顺序：`("petverse", "user_mem", "<user_id>")` 为用户级，
+`("petverse", "pet_mem", "<user_id>", "<pet_id>")` 为宠物级；异步接口经线程池代理同步实现以适配 Windows。
 """
 
 import asyncio
@@ -32,49 +28,29 @@ _ROOT_NS = "petverse"
 
 
 def user_ns(user_id: int) -> tuple[str, ...]:
-    """用户级记忆命名空间。
-
-    Returns:
-        三元组命名空间。
-    """
+    """用户级记忆命名空间（三元组）。"""
     return (_ROOT_NS, "user_mem", str(user_id))
 
 
 def pet_ns(user_id: int, pet_id: int) -> tuple[str, ...]:
-    """宠物级记忆命名空间。
-
-    Args:
-        user_id: 用户 ID（放在 pet_id 之前，保证同一用户的宠物记忆聚在同一前缀下）。
-
-    Returns:
-        四元组命名空间。
-    """
+    """宠物级记忆命名空间（四元组）；`user_id` 在 `pet_id` 之前，使同一用户的宠物记忆聚在同一前缀下。"""
     return (_ROOT_NS, "pet_mem", str(user_id), str(pet_id))
 
 
 def user_prefix(user_id: int) -> tuple[str, ...]:
-    """用户记忆的检索前缀（用于按前缀列出该用户全部用户级记忆）。
-
-    Returns:
-        命名空间前缀。
-    """
+    """用户记忆的检索前缀，用于按前缀列出该用户全部用户级记忆。"""
     return (_ROOT_NS, "user_mem", str(user_id))
 
 
 def pet_prefix(user_id: int) -> tuple[str, ...]:
-    """宠物记忆的检索前缀（跨该用户所有宠物）。
-
-    Returns:
-        命名空间前缀。
-    """
+    """宠物记忆的检索前缀，覆盖该用户所有宠物。"""
     return (_ROOT_NS, "pet_mem", str(user_id))
 
 
 class _ThreadedStore(PostgresStore):
-    """把 ``PostgresStore`` 的同步实现桥接成异步接口。
+    """把 `PostgresStore` 的同步实现桥接成异步接口。
 
-    与 ``checkpoint._ThreadedMemorySaver`` 同因同治：Windows 下 psycopg 异步连接不可用，
-    故异步方法统一经线程池调用同步实现，并对失败做静默降级。
+    Windows 下 psycopg 异步连接不可用，异步方法统一经线程池调用同步实现并静默降级，与 `checkpoint._ThreadedMemorySaver` 同因同治。
     """
 
     def __init__(self, pool: ConnectionPool) -> None:
@@ -83,11 +59,7 @@ class _ThreadedStore(PostgresStore):
         self._last_setup = 0.0
 
     async def _ensure_ready(self) -> bool:
-        """确保 store 表已建好（带冷却的惰性建表）。
-
-        Returns:
-            True 表示可读写；False 表示当前不可用。
-        """
+        """确保 store 表已建好（带冷却的惰性建表），返回是否可读写。"""
         if self._ready:
             return True
         if time.monotonic() - self._last_setup < _SETUP_RETRY_COOLDOWN:
@@ -103,18 +75,11 @@ class _ThreadedStore(PostgresStore):
         return self._ready
 
     async def ensure_ready(self) -> bool:
-        """显式触发建表（供启动阶段主动初始化使用）。"""
+        """显式触发建表，供启动阶段主动初始化使用。"""
         return await self._ensure_ready()
 
     async def aget(self, namespace: tuple, key: str, *, refresh_ttl=None):
-        """按命名空间 + key 读取单条记忆。
-
-        Args:
-            refresh_ttl: LangGraph 接口签名保留项；本地实现不涉及 TTL。
-
-        Returns:
-            记忆条目；不存在或读取失败时返回 None。
-        """
+        """按命名空间 + `key` 读取单条记忆，不存在或读取失败时返回 None。"""
         if not await self._ensure_ready():
             return None
         try:
@@ -126,19 +91,9 @@ class _ThreadedStore(PostgresStore):
     async def asearch(self, namespace_prefix: tuple, /, *, query=None,
                       filter=None, limit: int = 10, offset: int = 0,
                       refresh_ttl=None) -> list:
-        """按命名空间前缀列出记忆条目。
+        """按命名空间前缀列出记忆条目，`limit` 限制条数，不可用时返回空列表。
 
-        实现说明：只做前缀枚举，**不使用** ``query`` 做语义检索、也**不应用** ``filter``——
-        每个命名空间下的条目本来就少（受 ``MEMORY_MAX_ITEMS`` 限制），全量取出再拼进 Prompt
-        比引入向量检索更简单可控。参数保留是为了满足 ``BaseStore`` 的接口签名。
-
-        Args:
-            query: 语义检索语句（当前实现忽略）。
-            filter: 键值过滤条件（当前实现忽略）。
-            limit: 返回条数上限。
-
-        Returns:
-            记忆条目列表；不可用时返回空列表。
+        只做前缀枚举，不使用 `query` 语义检索、也不应用 `filter`：每个命名空间下条目很少，全量取出更简单可控，参数保留只为满足 `BaseStore` 签名。
         """
         if not await self._ensure_ready():
             return []
@@ -151,14 +106,7 @@ class _ThreadedStore(PostgresStore):
 
     async def aput(self, namespace: tuple, key: str, value: dict,
                    index=None, *, ttl=None) -> None:
-        """写入 / 覆盖一条记忆。
-
-        Args:
-            key: 记忆键（新增用 uuid，更新沿用原 key）。
-            value: 记忆内容字典（content / kind / petName / createdAt / updatedAt）。
-            index: 向量索引配置（当前未使用）。
-            ttl: 过期时间（当前未使用，长期记忆不设 TTL）。
-        """
+        """写入 / 覆盖一条记忆；`key` 新增用 uuid、更新沿用原 key，长期记忆不设 TTL。"""
         if not await self._ensure_ready():
             return
         try:
@@ -167,8 +115,7 @@ class _ThreadedStore(PostgresStore):
             logger.warning("写入长期记忆失败(忽略): ns=%s key=%s", namespace, key, exc_info=True)
 
     async def adelete(self, namespace: tuple, key: str) -> None:
-        """删除一条记忆。
-        """
+        """删除一条记忆，失败静默忽略。"""
         if not await self._ensure_ready():
             return
         try:
@@ -182,11 +129,7 @@ _pool: Optional[ConnectionPool] = None
 
 
 def _init_sync() -> None:
-    """同步创建连接池与 store（供 ``asyncio.to_thread`` 调用）。
-
-    Raises:
-        Exception: 连接池构造失败时抛出。
-    """
+    """同步创建连接池与 store（供 `asyncio.to_thread` 调用）。"""
     global _pool, _store
     pool = ConnectionPool(
         conninfo=settings.pg_dsn,
@@ -202,8 +145,7 @@ def _init_sync() -> None:
 
 
 async def init() -> None:
-    """初始化 store；失败时长期记忆整体降级为不可用，不影响对话。
-    """
+    """初始化 store；失败时长期记忆整体降级为不可用，不影响对话。"""
     global _store
     try:
         await asyncio.to_thread(_init_sync)
@@ -217,8 +159,7 @@ async def init() -> None:
 
 
 async def close() -> None:
-    """关闭连接池并清空 store 引用。
-    """
+    """关闭连接池并清空 store 引用。"""
     global _pool, _store
     pool, _pool, _store = _pool, None, None
     if pool is not None:
@@ -229,18 +170,10 @@ async def close() -> None:
 
 
 def get_store() -> Optional[BaseStore]:
-    """获取 store 实例（图编译注入与路由层直接用）。
-
-    Returns:
-        store；未初始化成功时返回 None。
-    """
+    """获取 store 实例，供图编译注入与路由层直接使用；未初始化成功时返回 None。"""
     return _store
 
 
 def available() -> bool:
-    """store 是否可用（仅代表对象已创建）。
-
-    Returns:
-        True 表示可以尝试读写长期记忆。
-    """
+    """store 是否可用；仅代表对象已创建，不代表 PG 可达。"""
     return _store is not None

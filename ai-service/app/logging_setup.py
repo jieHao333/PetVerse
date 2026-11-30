@@ -1,9 +1,8 @@
-"""日志初始化：为服务进程与命令行脚本提供统一格式（时间 / 级别 / logger 名）。"""
+"""日志初始化，为服务进程与命令行脚本提供统一格式（时间 / 级别 / logger 名）。"""
 
 import logging
 
-# httpx 对每个出站请求都打一条 INFO，而 Nacos 心跳每 5 秒一次、对话还会持续调用 LLM，
-# 不压制会刷屏；只收紧这一档噪音，WARNING 及以上仍照常输出。
+# httpx 对每个出站请求都打一条 INFO（Nacos 心跳、对话持续调用 LLM），不压制会刷屏，只收紧这一档噪音。
 _THIRD_PARTY_LOGGERS = ("httpx", "httpcore")
 
 

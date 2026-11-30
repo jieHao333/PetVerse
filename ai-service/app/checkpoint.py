@@ -1,11 +1,7 @@
-"""LangGraph 对话记忆（checkpoint）适配层。
+"""LangGraph 对话记忆（checkpoint）适配层：把 `PostgresSaver` 包装成 Windows 可用的异步 saver。
 
-把 LangGraph 官方的 ``PostgresSaver`` 包装成「Windows 可用的异步 saver」。官方实现走
-psycopg 异步连接，而本服务运行在 Windows 默认的 ProactorEventLoop 上（psycopg 异步连接不可用），
-因此这里把所有异步方法改为**经线程池调用同步实现**，对外仍是标准的 ``BaseCheckpointSaver``。
-
-设计取舍：所有读失败一律降级为「无历史」、写失败仅记日志。记忆是增强项，
-不能因为 PG 抖动就让用户这一轮问不出话。
+Windows 默认使用 ProactorEventLoop，psycopg 异步连接不可用，故所有异步方法改为经线程池调用同步实现。
+读写失败一律降级（读为无历史、写仅记日志）——记忆是增强项，不能因 PG 抖动让用户问不出话。
 """
 
 import asyncio
@@ -40,10 +36,9 @@ _THREAD_PREFIX = "petverse-chat"
 
 
 class _ThreadedMemorySaver(PostgresSaver):
-    """把 ``PostgresSaver`` 的同步实现桥接成异步接口。
+    """把 `PostgresSaver` 的同步实现桥接成异步接口。
 
-    每个异步方法都是「确保就绪 → ``asyncio.to_thread`` 调同步实现 → 异常降级」三段式，
-    这样调用方（LangGraph 运行时）感知不到线程边界。
+    每个异步方法都是「确保就绪 → 线程池调同步实现 → 异常降级」三段式，调用方感知不到线程边界。
     """
 
     def __init__(self, pool: ConnectionPool) -> None:
@@ -52,11 +47,7 @@ class _ThreadedMemorySaver(PostgresSaver):
         self._last_setup = 0.0
 
     async def _ensure_ready(self) -> bool:
-        """确保 checkpoint 表已建好（带冷却的惰性建表）。
-
-        Returns:
-            True 表示可以读写；False 表示当前不可用，调用方应走降级分支。
-        """
+        """确保 checkpoint 表已建好（带冷却的惰性建表），返回是否可读写。"""
         if self._ready:
             return True
         if time.monotonic() - self._last_setup < _SETUP_RETRY_COOLDOWN:
@@ -73,18 +64,11 @@ class _ThreadedMemorySaver(PostgresSaver):
         return self._ready
 
     async def ensure_ready(self) -> bool:
-        """显式触发建表（供启动阶段主动初始化使用）。"""
+        """显式触发建表，供启动阶段主动初始化使用。"""
         return await self._ensure_ready()
 
     async def aget_tuple(self, config: RunnableConfig) -> Optional[CheckpointTuple]:
-        """读取某 thread 的最新 checkpoint。
-
-        Args:
-            config: LangGraph 运行配置（含 ``thread_id``）。
-
-        Returns:
-            checkpoint 元组；不可用或读取失败时返回 None（等价于「没有历史」）。
-        """
+        """读取某 thread 的最新 checkpoint，不可用或读取失败时返回 None（等价于没有历史）。"""
         if not await self._ensure_ready():
             return None
         try:
@@ -97,17 +81,9 @@ class _ThreadedMemorySaver(PostgresSaver):
                     filter: Optional[dict] = None,
                     before: Optional[RunnableConfig] = None,
                     limit: Optional[int] = None) -> AsyncIterator[CheckpointTuple]:
-        """按条件列举 checkpoint。
+        """按条件列举 checkpoint；`config` 为 None 表示不限 thread，`before` / `limit` 限制范围与条数。
 
-        同步实现返回生成器，无法直接跨线程迭代，因此先 ``list`` 物化再逐条 yield。
-
-        Args:
-            config: 运行配置；None 表示不限 thread。
-            before: 只取该 checkpoint 之前的记录。
-            limit: 条数上限。
-
-        Yields:
-            CheckpointTuple。
+        同步实现返回生成器无法跨线程迭代，故先物化列表再逐条 yield；不可用时直接结束。
         """
         if not await self._ensure_ready():
             return
@@ -123,15 +99,7 @@ class _ThreadedMemorySaver(PostgresSaver):
     async def aput(self, config: RunnableConfig, checkpoint: Checkpoint,
                    metadata: CheckpointMetadata,
                    new_versions: ChannelVersions) -> RunnableConfig:
-        """写入一个 checkpoint（每个超级步调用一次）。
-
-        Args:
-            metadata: 元数据（来源、步号等）。
-            new_versions: 本步各 channel 的版本号。
-
-        Returns:
-            写入后的配置；失败时原样返回入参，图执行继续（记忆缺一步好过对话中断）。
-        """
+        """写入一个 checkpoint（每个超级步调用一次），失败时原样返回入参让图继续执行。"""
         if not await self._ensure_ready():
             return config
         try:
@@ -142,12 +110,7 @@ class _ThreadedMemorySaver(PostgresSaver):
 
     async def aput_writes(self, config: RunnableConfig, writes: Sequence[tuple[str, Any]],
                           task_id: str, task_path: str = "") -> None:
-        """写入节点的中间结果（LangGraph 用于并行分支的暂存与恢复）。
-
-        Args:
-            writes: ``(channel, value)`` 列表。
-            task_id: 产生这些写入的任务 ID。
-        """
+        """写入节点的中间结果（LangGraph 用于并行分支的暂存与恢复），失败仅记日志。"""
         if not await self._ensure_ready():
             return
         try:
@@ -156,11 +119,7 @@ class _ThreadedMemorySaver(PostgresSaver):
             logger.warning("写入对话 checkpoint 中间结果失败(忽略)", exc_info=True)
 
     async def adelete_thread(self, thread_id: str) -> None:
-        """删除一个 thread 的全部记忆（删会话时调用）。
-
-        Args:
-            thread_id: 线程标识（由 ``thread_config`` 生成）。
-        """
+        """删除一个 thread 的全部记忆，删会话时调用；`thread_id` 由 `thread_config` 生成。"""
         if not await self._ensure_ready():
             return
         try:
@@ -174,19 +133,14 @@ _pool: Optional[ConnectionPool] = None
 
 
 def _init_sync() -> None:
-    """同步创建连接池与 saver（供 ``asyncio.to_thread`` 调用）。
-
-    Raises:
-        Exception: 连接池构造失败时抛出。
-    """
+    """同步创建连接池与 saver（供 `asyncio.to_thread` 调用）。"""
     global _pool, _saver
     pool = ConnectionPool(
         conninfo=settings.pg_dsn,
         min_size=_POOL_MIN,
         max_size=_POOL_MAX,
         timeout=_POOL_TIMEOUT,
-        # autocommit + prepare_threshold=0：LangGraph 的建表语句与动态 SQL 不适合
-        # 服务端预编译；dict_row 让同步实现直接拿到字典形式的结果行。
+        # autocommit + prepare_threshold=0 适配 LangGraph 的建表与动态 SQL，dict_row 让同步实现直接拿到字典行。
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         open=False,
     )
@@ -196,8 +150,7 @@ def _init_sync() -> None:
 
 
 async def init() -> None:
-    """初始化 checkpoint saver；失败降级为「无记忆」但服务继续启动。
-    """
+    """初始化 checkpoint saver；失败降级为无记忆，但服务继续启动。"""
     global _saver
     try:
         await asyncio.to_thread(_init_sync)
@@ -211,8 +164,7 @@ async def init() -> None:
 
 
 async def close() -> None:
-    """关闭连接池并清空 saver 引用。
-    """
+    """关闭连接池并清空 saver 引用。"""
     global _pool, _saver
     pool, _pool, _saver = _pool, None, None
     if pool is not None:
@@ -223,39 +175,25 @@ async def close() -> None:
 
 
 def get_saver() -> Optional[BaseCheckpointSaver]:
-    """获取 saver 实例，供图编译时注入。
-
-    Returns:
-        saver；未初始化成功时返回 None——``StateGraph.compile(checkpointer=None)`` 是合法的，
-        此时图退化为无记忆执行。
-    """
+    """获取 saver 实例，供图编译时注入；未初始化成功时返回 None，图退化为无记忆执行。"""
     return _saver
 
 
 def available() -> bool:
-    """saver 是否可用（仅代表对象已创建，不代表此刻 PG 可达）。
-
-    Returns:
-        True 表示可以尝试读写记忆。
-    """
+    """saver 是否可用；仅代表对象已创建，不代表此刻 PG 可达。"""
     return _saver is not None
 
 
 def thread_config(user_id: int, session_id: int) -> dict:
     """构造 LangGraph 运行配置。
 
-    thread_id 用「用户 + 会话」两个维度拼成：会话级隔离保证不同会话互不串味，
-    带上 user_id 则顺手形成归属校验，跨用户猜 session_id 也读不到别人的记忆。
-
-    Returns:
-        可直接传给 ``graph.ainvoke`` / ``aget_state`` 的 config 字典。
+    `thread_id` 由「用户 + 会话」拼成：会话级隔离互不串味，带上 `user_id` 顺带形成归属校验。
     """
     return {"configurable": {"thread_id": f"{_THREAD_PREFIX}:{user_id}:{session_id}"}}
 
 
 async def adelete_thread(user_id: int, session_id: int) -> None:
-    """删除指定会话的对话记忆。
-    """
+    """删除指定会话的对话记忆。"""
     saver = _saver
     if saver is None:
         return

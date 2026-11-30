@@ -1,14 +1,7 @@
-"""自主 Agent 的状态定义。
+"""自主 Agent 的状态定义：对话 AgentLoop 的图状态与初始状态工厂。
 
-定义对话 AgentLoop 的图状态（TypedDict）与初始状态工厂。状态是「一轮对话」的
-唯一事实来源——模型决策、工具结果、引用来源、护栏标记都挂在上面，并由 checkpointer
-按 ``thread_id`` 持久化，下一轮自动恢复。
-
-设计要点：
-    1. ``messages`` 仍用 ``add_messages`` 且字段名不变——存量会话的 checkpoint 里只有这个
-       通道，改名或换 reducer 会让老会话「失忆」。
-    2. 其余字段全部 ``total=False``：节点只返回自己产出的键，未返回的保持原值。
-    3. ``knowledge`` 用自定义 reducer 而不是覆盖：一次对话可能检索多次，引用要累积去重。
+状态是一轮对话的唯一事实来源，由 checkpointer 按 `thread_id` 持久化；`messages` 沿用 `add_messages`
+且字段名不变（改名或换 reducer 会让存量会话失忆），其余字段 `total=False`，`knowledge` 累积去重。
 """
 
 from typing import Annotated, Any, Dict, List, TypedDict
@@ -19,16 +12,9 @@ from langgraph.graph.message import add_messages
 
 
 def merge_knowledge(left: List[dict], right: List[dict]) -> List[dict]:
-    """合并两批引用来源。
+    """合并两批引用来源，去重并保持先到先得顺序（即引用编号顺序）。
 
-    LangGraph 的普通通道是「后写覆盖」，但引用来源需要累积：模型可能先查症状、再查护理，
-    两次检索的片段都要出现在前端引用面板里。
-
-    Args:
-        left: 已累积的片段列表（LangGraph 传入的当前值，可能为 None）。
-
-    Returns:
-        去重后的合并列表，保持「先到先得」的顺序（即引用编号的先后顺序）。
+    普通通道是后写覆盖，引用来源却要累积：模型可能先查症状、再查护理，两次片段都要出现在引用面板里。
     """
     merged: List[dict] = []
     seen = set()
@@ -51,25 +37,8 @@ def merge_knowledge(left: List[dict], right: List[dict]) -> List[dict]:
 class AgentState(TypedDict, total=False):
     """对话 AgentLoop 的图状态。
 
-    Attributes:
-        messages: 完整消息流（用户 / AI 含 tool_calls / Tool 结果 / 最终答案），
-            由 ``add_messages`` 追加并按 id 去重。
-        query: 本轮用户问题原文，供日志与 mock 检索使用。
-        run_id: 本轮对话标识。写操作用它做幂等去重（同一轮内相同操作只执行一次），
-            重试时沿用同一个 ``run_id``，避免把加购重复提交。
-        pet: 宠物档案字典（工具与 Prompt 共用）。
-        user_id: 当前登录用户 ID，工具据此做数据隔离。
-        attachments: 本轮图片附件列表（当前只支持图片）。
-        system_prompt: ``prepare`` 组装的系统提示，``agent`` 每轮复用。
-        memory_text: 召回到的长期记忆（保留下来便于排障与观测）。
-        medical: 是否命中医疗 / 急症护栏。
-        approval_available: 人工审批通道是否可用（图是否带 checkpointer）。
-            敏感工具据此决定「挂起等审批」还是「直接拒绝执行」，不能降级为自动放行。
-        needs_evidence: 是否属于需要知识依据的问题（仅用于强化提示词，不做流程分支）。
-        step: 已执行的工具轮次，用于预算控制。
-        knowledge: 本轮引用来源，编号全局递增。
-        reply: 最终回答文本，供路由层落库。
-        vision: 是否多模态只读轮次（视觉模型通常不支持工具调用）。
+    `messages` 沿用 `add_messages` 且不可改名（存量 checkpoint 只有这个通道）；`knowledge` 累积去重，
+    `approval_available` 决定敏感工具挂起审批还是直接拒绝执行，不能降级为自动放行。
     """
 
     messages: Annotated[List[AnyMessage], add_messages]
@@ -92,24 +61,12 @@ class AgentState(TypedDict, total=False):
 def initial_state(query: str, pet: Dict[str, Any], user_id: int,
                   messages: List[AnyMessage],
                   attachments: List[Dict[str, Any]] | None = None) -> AgentState:
-    """构造一轮对话的初始状态。
+    """构造一轮对话的初始状态，显式列全字段以免各节点到处判空。
 
-    显式列全字段（含空默认值）：节点读取未初始化字段时会拿到 None，统一成空容器
-    可以省掉各节点里的判空分支。
-
-    ``run_id`` 在每次调用时生成：路由层在「首帧前失败」时会用同一个 state 重跑一次图，
-    ``run_id`` 不变，写操作因此能识别出「这次调用刚才已经执行过」。
-
-    Args:
-        query: 本轮用户问题原文（纯图片消息时为空串）。
-        messages: 已拼接历史的输入消息（含本轮 HumanMessage）。
-
-    Returns:
-        可直接传给 ``graph.ainvoke`` / ``graph.astream`` 的状态字典。
+    `run_id` 每次生成；路由层「首帧前失败」会用同一个 state 重跑图，`run_id` 不变，写操作据此识别重复执行。
     """
     return {
         "query": query,
-        # 每次构造初始状态生成一次；路由层重试会复用同一个 state，因此 run_id 不变。
         "run_id": uuid4().hex,
         "pet": pet or {},
         "user_id": user_id,

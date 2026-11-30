@@ -1,7 +1,7 @@
 """对象存储（阿里云 OSS）适配层。
 
-把对话图片附件上传到 OSS 并回传公网地址（图片直接以 URL 交给视觉模型），
-同时提供「按 key 读回字节」的通用能力，供后续需要服务端二次处理的场景使用。
+把对话图片附件上传到 OSS 并回传公网地址（图片以 URL 交给视觉模型），
+同时提供按 key 读回字节的能力，供服务端二次处理场景使用。
 """
 
 import asyncio
@@ -20,17 +20,12 @@ logger = logging.getLogger(__name__)
 # 所有 AI 附件统一放在该前缀下，便于按用户目录做权限校验与生命周期清理。
 KEY_ROOT = "ai-chat"
 
-# 上传重试次数：OSS 偶发 5xx 很常见，重试一次即可覆盖大部分瞬时抖动，
-# 次数再多会拖长用户等待（附件上传是对话的前置阻塞步骤）。
+# 上传重试次数：覆盖 OSS 偶发 5xx，再多会拖长用户等待（附件上传是对话的前置阻塞步骤）。
 _UPLOAD_ATTEMPTS = 2
 
 
 class OssError(Exception):
-    """对象存储相关错误（配置缺失、上传失败）。
-
-    单独定义而非复用 ``RuntimeError``：路由层要据此返回可读提示（500 + 中文原因），
-    与参数类错误（400）区分开。
-    """
+    """对象存储错误（配置缺失、上传失败），路由层据此返回 500 + 中文原因而非 400"""
 
 
 # oss2.Bucket 内部持有连接池，构造一次复用；_lock 防止并发首次调用重复初始化。
@@ -39,11 +34,7 @@ _lock = threading.Lock()
 
 
 def configured() -> bool:
-    """检查 OSS 四项必填配置是否齐备。
-
-    Returns:
-        True 表示可以调用 OSS；False 表示缺少 endpoint / ak / sk / bucket 之一。
-    """
+    """检查 OSS 四项必填配置是否齐备（endpoint / ak / sk / bucket）"""
     return bool(settings.OSS_ENDPOINT.strip() and settings.OSS_ACCESS_KEY_ID.strip()
                 and settings.OSS_ACCESS_KEY_SECRET.strip() and settings.OSS_BUCKET_NAME.strip())
 
@@ -51,34 +42,18 @@ def configured() -> bool:
 def chat_key(user_id: int, ext: str) -> str:
     """生成对话附件的对象 key。
 
-    路径按 ``{根}/{用户}/{日期}/{uuid}{后缀}`` 组织：用户段用于越权校验，日期段便于
-    按时间清理历史附件，uuid 保证并发上传不撞名。
-
-    Args:
-        ext: 文件后缀（含点号，如 ``.png``）。
-
-    Returns:
-        OSS 对象 key。
+    按 `{根}/{用户}/{日期}/{uuid}{后缀}` 组织：用户段用于越权校验，日期段便于按时间清理，uuid 保证不撞名。
     """
     return f"{KEY_ROOT}/{user_id}/{time.strftime('%Y%m%d')}/{uuid4().hex}{ext}"
 
 
 def is_own_key(key: str, user_id: int) -> bool:
-    """判断对象 key 是否落在该用户的命名空间内。
-
-    Returns:
-        True 表示 key 以该用户的目录前缀开头，可以读取。
-    """
+    """判断对象 key 是否落在该用户的命名空间内"""
     return bool(key) and key.startswith(f"{KEY_ROOT}/{user_id}/")
 
 
 def _build_url(key: str) -> str:
-    """拼出对象的公网访问地址。
-
-    Returns:
-        配置了 ``OSS_DOMAIN`` 时用自定义域名（CDN），否则按 ``{bucket}.{endpoint}/{key}``
-        拼默认地址。
-    """
+    """拼出对象的公网访问地址；配置了 `OSS_DOMAIN` 时用自定义域名（CDN）"""
     domain = settings.OSS_DOMAIN.strip()
     if domain:
         return f"{domain.rstrip('/')}/{key}"
@@ -90,12 +65,7 @@ def _build_url(key: str) -> str:
 def _bucket() -> oss2.Bucket:
     """获取（并按需创建）Bucket 客户端。
 
-    Returns:
-        可用的 ``oss2.Bucket`` 实例。
-
-    Raises:
-        OssError: 配置不完整时抛出。错误文案面向终端用户，只说明「暂时不可用」，
-            具体缺哪几项配置写在日志里，避免把部署细节暴露给普通用户。
+    配置不完整时抛 `OssError`，文案只说明暂不可用，缺失项写在日志里避免暴露部署细节。
     """
     global _bucket_client
     if _bucket_client is None:
@@ -116,16 +86,7 @@ def _bucket() -> oss2.Bucket:
 async def upload(key: str, data: bytes, content_type: str) -> str:
     """上传对象并返回可访问 URL。
 
-    Args:
-        key: 目标对象 key（建议由 ``chat_key`` 生成）。
-        content_type: MIME 类型；为空时退化为 ``application/octet-stream``，
-            否则浏览器会按错误类型处理。
-
-    Returns:
-        对象的公网 URL。
-
-    Raises:
-        OssError: 配置缺失或重试后仍上传失败。
+    `content_type` 为空时退化为 `application/octet-stream`；配置缺失或重试后仍失败抛 `OssError`。
     """
     bucket = _bucket()
     last_exc: Optional[Exception] = None
@@ -147,13 +108,7 @@ async def upload(key: str, data: bytes, content_type: str) -> str:
 
 
 async def get_bytes(key: str) -> Optional[bytes]:
-    """按 key 读回对象字节。
-
-    读取失败不抛错：调用方拿到 None 后自行降级，比让整轮对话失败更合理。
-
-    Returns:
-        文件字节；失败或配置缺失时返回 None。
-    """
+    """按 key 读回对象字节；读取失败返回 None 由调用方降级，不抛错"""
     try:
         bucket = _bucket()
         return await asyncio.to_thread(lambda: bucket.get_object(key).read())

@@ -1,20 +1,7 @@
-"""养宠顾问对话的自主 AgentLoop。
+"""养宠顾问对话的自主 AgentLoop：prepare → agent ⇄ act，预算耗尽走 conclude，最后 finalize。
 
-以「模型 + 工具」的最小循环替代改造前的固定编排图。图里只有五个节点，
-其中真正做决策的只有 ``agent`` 一个——调不调工具、调哪个、调几次、什么时候停，
-全部由模型在 ``agent`` 节点里自行判断；其余节点负责上下文准备、工具执行与结果收口。
-
-拓扑（与 LangChain 1.0 ``create_agent`` 的 model ⇄ tools 循环同构）::
-
-    START → prepare → agent ─┬─(有 tool_calls 且未超预算)→ act → agent
-                             ├─(达到 AGENT_MAX_STEPS)────→ conclude → finalize
-                             └─(无 tool_calls)──────────→ finalize → END
-
-降级策略：
-    - 长期记忆读失败 → 本轮不注入记忆，不影响对话；
-    - 工具参数错误 → ToolNode 转成错误 ToolMessage 交回模型自行纠正；
-    - 知识检索不可用 → ``RagUnavailable`` 向上抛，由路由层转 error 帧（保持改造前的语义：
-      知识问答宁可明确失败，也不要无依据作答）。
+是否调工具、调哪个、调几次由模型在 `agent` 节点里自行判断，其余节点只准备上下文、执行工具与收口；
+降级：记忆读失败本轮不注入，工具参数错误由 ToolNode 回填给模型纠正，知识检索不可用抛 `RagUnavailable`。
 """
 
 import logging
@@ -40,7 +27,7 @@ from app.schemas import PetInfo
 
 logger = logging.getLogger(__name__)
 
-# 对外公开的入口：``initial_state`` 与图一起导出，调用方不必再记状态定义在哪个模块。
+# 图与 `initial_state` 一并导出，调用方不必再记状态定义在哪个模块。
 __all__ = ["approval_available", "get_chat_agent", "initial_state", "preview_knowledge", "should_act"]
 
 # 节点名集中定义：路由层按节点名过滤流式 token 与引用更新，改名必须同步 chat.py。
@@ -50,8 +37,7 @@ NODE_ACT = "act"
 NODE_CONCLUDE = "conclude"
 NODE_FINALIZE = "finalize"
 
-# 预算耗尽时的收口指令：必须显式禁止再调工具，否则模型会继续返回 tool_calls，
-# 而历史里没有对应的 ToolMessage，下一轮请求会被接口判为非法。
+# 收口指令必须显式禁止再调工具，否则模型会继续返回 tool_calls，而历史里没有对应 ToolMessage，接口判非法。
 _CONCLUDE_HINT = ("\n\n【重要】本轮工具调用次数已达上限，禁止再发起任何工具调用，"
                   "请直接基于当前已有信息给出最终答复；信息不足时如实说明，不要编造。")
 
@@ -60,14 +46,7 @@ _SKIPPED_TOOL_NOTE = "本轮工具调用次数已达上限，该调用未执行�
 
 
 def _pet_info(state: AgentState) -> PetInfo:
-    """从状态里还原宠物档案。
-
-    Args:
-        state: 图状态（``pet`` 为前端透传的字典）。
-
-    Returns:
-        校验通过的 ``PetInfo``；字段非法时退化为空档案（档案不合法不该让整轮失败）。
-    """
+    """从状态还原宠物档案，字段非法时退化为空档案。"""
     try:
         return PetInfo(**(state.get("pet") or {}))
     except Exception:
@@ -76,11 +55,7 @@ def _pet_info(state: AgentState) -> PetInfo:
 
 
 def _last_ai_message(messages: Sequence[AnyMessage]) -> Optional[AIMessage]:
-    """取最近一条 AI 消息。
-
-    Returns:
-        最后一条 ``AIMessage``；没有时返回 None。
-    """
+    """取最近一条 AI 消息，没有时返回 None。"""
     for msg in reversed(list(messages or [])):
         if isinstance(msg, AIMessage):
             return msg
@@ -88,14 +63,9 @@ def _last_ai_message(messages: Sequence[AnyMessage]) -> Optional[AIMessage]:
 
 
 async def _recall_memory(state: AgentState, config: RunnableConfig) -> str:
-    """召回「用户级 + 当前宠物级」长期记忆。
+    """召回「用户级 + 当前宠物级」长期记忆，每行一条。
 
-    Args:
-        state: 图状态（读 ``pet`` / ``user_id``）。
-        config: 运行配置，必须携带 ``store``（编译期注入），否则直接跳过。
-
-    Returns:
-        每行一条、形如 ``- [用户] 偏好…`` 的文本；未开启或读取失败时为空串。
+    `config` 必须携带编译期注入的 `store`；未开启记忆或读取失败时返回空串。
     """
     if not settings.MEMORY_ENABLED:
         return ""
@@ -132,11 +102,7 @@ async def _recall_memory(state: AgentState, config: RunnableConfig) -> str:
 
 
 def _has_image(attachments: Sequence[Dict[str, Any]]) -> bool:
-    """判断本轮是否带可识别的图片。
-
-    Returns:
-        True 表示至少有一张带 URL 的图片。
-    """
+    """判断本轮是否带可识别的图片（至少一张带 URL 的图片）。"""
     for att in attachments or []:
         if att.get("type") == KIND_IMAGE and (att.get("url") or "").strip():
             return True
@@ -144,22 +110,10 @@ def _has_image(attachments: Sequence[Dict[str, Any]]) -> bool:
 
 
 async def prepare(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-    """上下文准备节点（确定性，不调用模型）。
+    """上下文准备节点：组装档案、长期记忆、医疗护栏与系统提示，不调用模型。
 
-    职责边界：只准备「每一轮都必然需要」的上下文——宠物档案、长期记忆、医疗护栏、
-    系统提示。**不预取知识检索结果**，那是模型在 ``agent`` 节点里自行决定的事。
-
-    例外是多模态轮次：视觉模型通常不支持工具调用，因此图片轮次改为「预检索 + 单轮直答」，
-    否则用户发一张皮肤患处照片提问，模型将拿不到任何知识依据。
-
-    Args:
-        config: 运行配置（用于取 store）。
-
-    Returns:
-        需要写回的字段：档案、记忆、护栏标记、系统提示、视觉标记、初始步数。
-
-    Raises:
-        ``kb.search.RagUnavailable``：视觉轮次预检索失败时向上抛，由路由层转 error 帧。
+    只准备每轮必然需要的上下文，不预取知识检索；视觉模型通常不支持工具调用，图片轮次改为预检索 + 单轮直答，
+    预检索失败向上抛 `RagUnavailable`，由路由层转 error 帧。
     """
     query = (state.get("query") or "").strip()
     pet = _pet_info(state)
@@ -180,8 +134,7 @@ async def prepare(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
         knowledge = hits or []
         knowledge_text = kb_search.format_context(knowledge)
 
-    # 提示词里的能力描述必须与本次实际绑定的工具一致：多写一段「发布会审批」，
-    # 模型就会去调一个不存在的工具，然后回复「我没有这个权限」。
+    # 提示词的能力描述必须与实际绑定的工具一致，否则模型会去调一个不存在的工具。
     groups = enabled_groups()
     system_prompt = build_agent_prompt(
         pet,
@@ -215,35 +168,17 @@ async def prepare(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
 
 
 async def _model_for(state: AgentState):
-    """按本轮是否多模态选择模型客户端。
+    """按本轮是否多模态选择模型客户端，视觉轮次取视觉模型。
 
-    Args:
-        state: 图状态（读 ``vision``）。
-
-    Returns:
-        对话模型或视觉模型客户端（由 ``app.model_registry`` 按当前生效模型构造）。
-
-    Raises:
-        ImportError: 对应协议的 SDK 未安装时抛出。
-        RuntimeError: 判定为视觉轮次但没有任何可用的视觉模型时抛出。
+    视觉轮次没有可用的视觉模型时抛 `RuntimeError`，对应协议的 SDK 未安装时抛 `ImportError`。
     """
     return await get_vision_client() if state.get("vision") else await get_client()
 
 
 async def call_model(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-    """模型节点：把决策权交给模型。
+    """模型节点：把决策权交给模型，由它选择继续调工具或给出最终答复。
 
-    每次进入本节点，模型会看到「系统提示 + 裁剪后的完整消息流（含之前的工具结果）」，
-    然后自行选择：继续调用工具（返回 ``tool_calls``），或给出最终答复（返回文本）。
-
-    Args:
-        config: 运行配置（LangGraph 注入，本节点未直接使用）。
-
-    Returns:
-        ``{"messages": [AIMessage]}``：模型本轮产出，可能是工具调用也可能是答案。
-
-    Raises:
-        Exception: 模型调用失败时向上抛，由路由层决定重试或返回 error 帧。
+    送模型前先裁剪历史并补齐中断留下的半截工具调用；mock 模式不跑图，这里仅作防御。
     """
     if settings.is_mock:
         # mock 模式不跑图（路由层直接走模拟流），这里仅作防御。
@@ -271,20 +206,10 @@ async def call_model(state: AgentState, config: RunnableConfig) -> Dict[str, Any
 
 
 def _tool_error_message(exc: Exception) -> str:
-    """工具异常 → 回填给模型的错误说明（工具层面的兜底，不结束整轮）。
+    """把工具异常改写成回填给模型的简短说明，避免异常原文里的内部细节被复述给用户。
 
-    ``ToolNode`` 默认会把异常原文塞进 ``ToolMessage`` 交给模型。原文里可能有内部地址、
-    凭证明细、运维命令，模型完全可能照着复述给用户——所以这里统一改写：
-
-    Args:
-        exc: 工具执行时抛出的异常。
-
-    Returns:
-        给模型看的简短说明。
-
-    Raises:
-        ``kb.search.RagUnavailable``: 知识检索不可用时不降级——知识问答宁可整轮明确失败
-            （路由层下发通用错误帧），也不要让模型拿着「检索不可用」继续编答案。
+    参数校验错误来自工具 schema、不含内部信息，保留给模型自我纠正；`RagUnavailable` 原样上抛，
+    知识问答宁可整轮明确失败，也不让模型拿着「检索不可用」继续编答案。
     """
     if isinstance(exc, kb_search.RagUnavailable):
         raise exc
@@ -299,22 +224,10 @@ def _tool_error_message(exc: Exception) -> str:
 
 
 async def run_tools(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-    """工具执行节点。
+    """工具执行节点，用官方 `ToolNode` 处理并行调用、参数校验回填与状态注入。
 
-    用 LangGraph 官方的 ``ToolNode`` 而不是自己写循环：它已经处理好并行调用、
-    参数校验失败的错误消息回填、以及 ``InjectedState`` 的状态注入。
-    异常回填文案由 ``_tool_error_message`` 统一改写——默认行为会把异常原文交给模型，
-    内部细节可能被复述给终端用户。
-
-    工具若声明了 ``response_format="content_and_artifact"``（知识检索就是这样），
-    模型只看 content，结构化命中放在 ``ToolMessage.artifact`` 里，本节点把它收集到
-    ``knowledge`` 通道，供路由层推送引用面板。
-
-    Returns:
-        ``{"messages": [...], "knowledge": [...], "step": n+1}``。
-
-    Raises:
-        ``kb.search.RagUnavailable``：知识库不可用时向上抛（工具执行期异常不被 ToolNode 吞掉）。
+    异常文案由 `_tool_error_message` 统一改写；带 `response_format="content_and_artifact"` 的工具
+    把结构化命中放在 `artifact` 里，本节点收集到 `knowledge` 通道，供路由层推送引用面板。
     """
     step = int(state.get("step") or 0) + 1
     tools = await build_tools_async(ToolContext(user_id=state.get("user_id", 0)))
@@ -338,11 +251,7 @@ async def run_tools(state: AgentState, config: RunnableConfig) -> Dict[str, Any]
 
 
 def _pending_tool_calls(state: AgentState) -> List[dict]:
-    """取出「已请求但尚未执行」的工具调用。
-
-    Returns:
-        工具调用字典列表；没有时为空列表。
-    """
+    """取出已请求但尚未执行的工具调用，没有时返回空列表。"""
     last = _last_ai_message(state.get("messages") or [])
     if last is None:
         return []
@@ -350,20 +259,10 @@ def _pending_tool_calls(state: AgentState) -> List[dict]:
 
 
 async def conclude(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-    """预算耗尽时的强制收口语节点。
+    """预算耗尽时的强制收口节点。
 
-    模型可能一直想调工具。到上限后不能直接丢一个「有 tool_calls 却没有 ToolMessage」的
-    历史给下一轮——OpenAI 兼容接口会报 400。这里先为每个未执行的调用补一条说明性的
-    ToolMessage（模型自己也知道该调用了没执行），再不绑工具地要一次最终答复。
-
-    Args:
-        config: 运行配置（未直接使用）。
-
-    Returns:
-        ``{"messages": [ToolMessage..., AIMessage]}``。
-
-    Raises:
-        Exception: 模型调用失败时向上抛。
+    模型可能一直想调工具；到上限后直接丢掉「有 tool_calls 却没有 ToolMessage」的历史会让接口报 400，
+    因此先为每个未执行调用补一条说明性 ToolMessage，再不绑工具地要一次最终答复。
     """
     pending = _pending_tool_calls(state)
     patches = [
@@ -389,14 +288,7 @@ async def conclude(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
 
 
 async def finalize(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
-    """收口节点：把最终答复提取到 ``reply``，供路由层落库。
-
-    Args:
-        config: 运行配置（未直接使用）。
-
-    Returns:
-        ``{"reply": str}``。空回复保持空串（与改造前一致，路由层按原逻辑处理）。
-    """
+    """收口节点：把最终答复提取到 `reply` 供路由层落库，空回复保持空串。"""
     last = _last_ai_message(state.get("messages") or [])
     reply = (last.text or "").strip() if last else ""
     if not reply:
@@ -405,11 +297,7 @@ async def finalize(state: AgentState, config: RunnableConfig) -> Dict[str, Any]:
 
 
 def should_act(state: AgentState) -> str:
-    """条件边：决定循环继续、收敛还是结束。
-
-    Returns:
-        ``"act"`` / ``"conclude"`` / ``"finalize"`` 之一。
-    """
+    """条件边：决定继续循环、收敛还是结束，返回 `"act"` / `"conclude"` / `"finalize"`。"""
     pending = _pending_tool_calls(state)
     if not pending:
         # 模型没有请求工具，说明它认为信息够了——这条 AI 消息就是答案。
@@ -425,22 +313,14 @@ _graph_has_saver = False
 
 
 def approval_available() -> bool:
-    """人工审批通道是否可用。
-
-    Returns:
-        True 表示图编译时注入了 checkpointer，``interrupt`` 能挂起并恢复；False 表示
-        没有可恢复的现场，敏感工具应直接拒绝执行。
-    """
+    """人工审批通道是否可用：图编译时注入了 checkpointer 才为 True，否则敏感工具应直接拒绝执行。"""
     return _graph_has_saver
 
 
 def get_chat_agent():
-    """取得（首次调用时编译）对话 Agent 图。
+    """取得（首次调用时编译）对话 Agent 图，按进程缓存一份。
 
-    编译成本不低，且图本身无状态（状态在 checkpoint 里），因此按进程缓存一份。
-
-    Returns:
-        已编译的 ``CompiledStateGraph``，注入了 checkpointer（对话记忆）与 store（长期记忆）。
+    图本身无状态（状态在 checkpoint 里），编译成本不低；编译时注入 checkpointer 与长期记忆 store。
     """
     global _graph, _graph_has_saver
     if _graph is not None:
@@ -474,16 +354,9 @@ def get_chat_agent():
 
 
 async def preview_knowledge(state: AgentState) -> List[dict]:
-    """mock 模式下的引用预览。
+    """mock 模式下的引用预览：按与正式链路一致的关键词判定做一次直达检索。
 
-    mock 模式不调用模型（也就没有工具决策），但前端仍应看到「这个问题能命中哪些资料」。
-    这里按与正式链路一致的关键词判定做一次直达检索，失败只记日志。
-
-    Args:
-        state: 图状态（读 ``query`` / ``pet``）。
-
-    Returns:
-        知识片段列表；不需要检索或检索失败时为空列表。
+    mock 不调用模型也就没有工具决策，但前端仍应看到能命中哪些资料；检索失败只记日志、返回空列表。
     """
     query = (state.get("query") or "").strip()
     if not settings.RAG_ENABLED or not query:

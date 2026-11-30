@@ -1,12 +1,7 @@
-"""知识库管理接口（管理员限定）。
+"""知识库管理接口（管理员限定）：文档列表、在线预览、原文下载、上传入库、删除与全量重建。
 
-为后台管理页提供知识库的增删查与重建能力——文档列表、在线预览、原文下载、上传入库、
-删除、全量重建。四个写操作与全部读操作都受同一套管理员校验保护。
-
-鉴权说明：管理员身份取网关鉴权后注入的 ``X-User-Role``（网关会先剥离客户端同名头）。
-``X-Kb-Admin`` + ``KB_ADMIN_TOKEN`` 是留给「不经网关直连本服务跑运维」的备选通道——
-没有这条通道时，任何能直连 8086 端口的进程伪造一个 ``X-User-Role: ADMIN`` 就能改写
-所有用户共享的检索语料。
+管理员身份取网关注入的 `X-User-Role`，`X-Kb-Admin` + `KB_ADMIN_TOKEN` 是直连运维的备选通道，
+否则任何能直连端口的进程伪造 ADMIN 头即可改写所有用户共享的检索语料。
 """
 
 import asyncio
@@ -28,8 +23,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/ai")
 
-# 重建是重操作（清库 + 全量向量化），用锁保证同一时刻只有一个在跑；
-# 用 locked() 先行判断，让第二个请求立刻拿到「正在重建」而不是排队等到天荒地老。
+# 重建是重操作（清库 + 全量向量化），用锁保证同一时刻只有一个在跑；`locked()` 先行判断让第二个请求立刻得到「正在重建」。
 _reindex_lock = asyncio.Lock()
 
 _ERROR_MSG = "知识库服务暂时不可用，请稍后再试"
@@ -46,11 +40,7 @@ _MIME_BY_SUFFIX = {
 def _inside_allowed_dirs(target: FsPath) -> bool:
     """判断路径是否落在允许读取的目录内（防路径穿越）。
 
-    ``file_path`` 来自数据库，而数据库里的值可能来自上传 / 迁移 / 手工改库，
-    不能假定它一定安全，读取前必须用 realpath 做一次归属校验。
-
-    Returns:
-        True 表示位于语料目录或上传留存目录内，可以读取。
+    `file_path` 来自数据库，其值可能经上传 / 迁移 / 手工改库，读取前必须按 realpath 校验归属。
     """
     try:
         resolved = target.resolve()
@@ -58,7 +48,7 @@ def _inside_allowed_dirs(target: FsPath) -> bool:
         return False
     for root in (settings.knowledge_dir, settings.kb_storage_dir):
         try:
-            # is_relative_to 基于已解析路径比较，可识别 ``../`` 与符号链接穿越。
+            # is_relative_to 基于已解析路径比较，可识别 ../ 与符号链接穿越。
             if resolved.is_relative_to(root.resolve()):
                 return True
         except OSError:
@@ -75,17 +65,7 @@ async def list_documents(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """分页查询知识库文档。
-
-    Args:
-        page: 页码（从 1 开始）。
-        size: 每页条数（1~100）。
-        keyword: 模糊过滤关键词（匹配文档名 / 来源 / 分类 / doc_id）。
-
-    Returns:
-        ``ok({items, total, page, size, pages, totalDocuments, totalChunks, totalChars,
-        supportedKinds})``；非管理员返回 403。
-    """
+    """分页查询知识库文档（`keyword` 模糊匹配文档名 / 来源 / 分类 / `doc_id`）；非管理员返回 403"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="知识库")
     if denied is not None:
         return denied
@@ -117,14 +97,9 @@ async def preview_document(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """文档在线预览。
+    """文档在线预览：优先重解析原文，原文缺失或解析失败时回退按 `chunk_index` 拼接入库片段。
 
-    优先重解析原文（排版完整、无切分重叠）；原文缺失或解析失败时回退为「按 chunk_index
-    拼接入库片段」——后者能看到片段边界与上下文前缀，排查召回问题时反而更有用。
-
-    Returns:
-        ``ok({docId, name, source, kind, format, content, contentFrom, hasFile, chunks,
-        chunkCount})``；``contentFrom`` 标明正文来源（``file`` / ``chunks``）。
+    `contentFrom` 标明正文来源（`file` / `chunks`）。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="知识库")
     if denied is not None:
@@ -169,14 +144,7 @@ async def download_document_file(
     x_user_role: Optional[str] = Header(default=None, alias="X-User-Role"),
     x_kb_admin: Optional[str] = Header(default=None, alias="X-Kb-Admin"),
 ):
-    """回读文档原文文件。
-
-    Args:
-        inline: True 走浏览器内联渲染，False 作为附件下载。
-
-    Returns:
-        文件字节流（带 Content-Disposition / Content-Type）；文档无留存原文时返回 404 报文。
-    """
+    """回读文档原文文件，`inline` 控制浏览器内联渲染或作为附件下载；无留存原文时返回 404 报文"""
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="知识库")
     if denied is not None:
         return denied
@@ -198,8 +166,7 @@ async def download_document_file(
         return JSONResponse(status_code=200, content=fail(500, "文档文件读取失败"))
 
     disposition = "inline" if inline else "attachment"
-    # 中文文件名必须走 RFC 5987 的 filename*（UTF-8 百分号编码），
-    # 同时保留 ASCII 兜底名，兼容不认 filename* 的老客户端。
+    # 中文文件名必须走 RFC 5987 的 filename*（UTF-8 百分号编码），并保留 ASCII 兜底名兼容不认 filename* 的老客户端。
     quoted = urllib.parse.quote(target.name)
     return Response(
         content=data,
@@ -226,16 +193,7 @@ async def upload_document(
 ):
     """上传知识文档并入库（解析 → 切分 → 向量化 → 覆盖写入）。
 
-    按 ``doc_id``（文件名主干）覆盖：同名文件重复上传视为「更新该文档」，
-    旧片段在同一事务内先删后写，不会残留孤儿数据。
-
-    Args:
-        title: 文档标题（可选）。
-        category: 分类（可选）。
-        species: 适用物种，逗号分隔（可选）。
-
-    Returns:
-        ``ok({docId, source, chunks, skipped, sha256})``；格式 / 大小 / 解析错误返回 400。
+    按 `doc_id`（文件名主干）覆盖，同名重复上传视为更新该文档；格式 / 大小 / 解析错误返回 400。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="知识库")
     if denied is not None:
@@ -280,11 +238,7 @@ async def delete_document(
 ):
     """删除知识文档。
 
-    ``kb_chunk`` 通过外键 ``ON DELETE CASCADE`` 一并删除（含向量），随后让 BM25 索引失效；
-    上传文档的留存原文会清理，**仓库语料源文件不动**——重新全量重建会把它带回来。
-
-    Returns:
-        ``ok({"docId": doc_id})``；文档不存在返回 404。
+    `kb_chunk` 随外键 `ON DELETE CASCADE` 一并删除（含向量）并使 BM25 索引失效；上传留存原文会清理，仓库语料源文件不动。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="知识库")
     if denied is not None:
@@ -313,10 +267,7 @@ async def reindex(
 ):
     """用仓库语料目录全量重建知识库。
 
-    语义是「清空后重建」：上传的文档也会被清掉，因此该操作应视为「恢复出厂语料」。
-
-    Returns:
-        ``ok(summary)``；已有重建任务在跑时返回 409。
+    语义是「清空后重建」，上传的文档也会被清掉；已有重建任务在跑时返回 409。
     """
     denied = admin_denied(x_user_id, x_user_role, x_kb_admin, resource="知识库")
     if denied is not None:

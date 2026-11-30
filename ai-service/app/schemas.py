@@ -1,10 +1,8 @@
 """请求 / 响应数据契约，兼作喂给 LLM 的结构化输出模型。
 
-两类模型同名同义（如 ``PetHealthReport`` 既是输出 schema 也是接口返回体），放一起避免漂移。
-
-注意：字段上的 ``description`` 不只是文档——带 description 的模型会经 ``model_json_schema()``
-注入提示词（见 ``app.llm.astructured_invoke`` 下发的 schema），改写这些文案会直接影响
-模型输出质量，勿随意精简。
+同名模型既是输出 schema 也是接口返回体，放一起避免漂移。
+字段 `description` 会经 `model_json_schema()` 注入提示词（见 `app.llm.astructured_invoke`），
+改写这些文案会直接影响模型输出质量，勿随意精简。
 """
 
 from typing import Any, Dict, List, Literal, Optional
@@ -13,10 +11,9 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class PetInfo(BaseModel):
-    """当前咨询的宠物档案（前端从 pet-service 取到后原样透传）。
+    """当前咨询的宠物档案，前端从 pet-service 取到后原样透传。
 
-    字段几乎全为可选：用户没建档也能直接开问，缺失时 Prompt 里对应行省略。
-    ``health`` 是自由键值对（体重 / 疫苗 / 驱虫 / 病史），键名约定见 ``app.persona._HEALTH_LABELS``。
+    字段几乎全为可选，缺失时 Prompt 对应行省略；`health` 为自由键值对（体重 / 疫苗 / 驱虫 / 病史），键名约定见 `app.persona._HEALTH_LABELS`。
     """
 
     id: Optional[int] = None
@@ -32,7 +29,7 @@ class PetInfo(BaseModel):
 
 
 class AttachmentInfo(BaseModel):
-    """单条对话附件；当前只支持图片，``key`` 保留给服务端追溯 OSS 对象。"""
+    """单条对话附件；当前只支持图片，`key` 保留给服务端追溯 OSS 对象。"""
 
     type: str = Field(default="image", description="附件类型，当前仅支持 image")
     url: str = Field(description="附件地址（OSS 公网 URL）")
@@ -43,7 +40,7 @@ class AttachmentInfo(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    """对话请求体；``message`` 与 ``attachments`` 至少有一个，校验在路由层做以返回业务错误码。"""
+    """对话请求体；`message` 与 `attachments` 至少有一个，校验在路由层做以返回业务错误码。"""
 
     message: str = Field(default="", description="用户本轮输入的文字消息；纯图片时可缺省")
     pet: PetInfo = Field(default_factory=PetInfo, description="当前咨询的宠物信息（缺省时不拼宠物档案）")
@@ -54,7 +51,7 @@ class ChatRequest(BaseModel):
 
 
 class ApprovalRequest(BaseModel):
-    """敏感操作的人工审批请求，由前端收到 SSE ``approval`` 帧后提交。
+    """敏感操作的人工审批请求，由前端收到 SSE `approval` 帧后提交。
 
     批准则图从挂起点继续执行，拒绝则工具返回「未批准」，两者都会跑完这一轮对话。
     """
@@ -66,7 +63,7 @@ class ApprovalRequest(BaseModel):
 
 
 class SessionItem(BaseModel):
-    """会话列表项；``petId`` 用字符串以与持久层返回格式保持一致。"""
+    """会话列表项；`petId` 用字符串以与持久层返回格式保持一致。"""
 
     id: int
     petId: str = "0"
@@ -105,14 +102,13 @@ class HistoryData(BaseModel):
 
 
 def ok(data: Any = None) -> dict:
-    """构造成功报文（全站 HTTP 状态码恒为 200，业务结果由 ``code`` 表达）。"""
+    """构造成功报文（全站 HTTP 状态码恒为 200，业务结果由 `code` 表达）。"""
     return {"code": 200, "msg": "success", "data": data}
 
 
 def fail(code: int, msg: str) -> dict:
-    """构造失败报文。
+    """构造失败报文；`msg` 需为可直接展示的中文提示，不要把技术细节透给前端。
 
-    ``msg`` 需为可直接展示的中文提示，不要把技术细节透给前端；
     错误码约定：401 未登录 / 400 参数错误 / 403 无权限 / 404 不存在 / 409 冲突 / 429 过载 / 500 异常。
     """
     return {"code": code, "msg": msg, "data": None}
@@ -166,8 +162,7 @@ class ReviewSummary(BaseModel):
 class RecommendItem(BaseModel):
     """单条推荐结果（LLM 重排输出）。
 
-    id 用字符串传递：业务侧雪花 ID 有 19 位，以 JSON 数字形态经过网关时可能被按
-    float64 重编码而改值；字符串在 OpenAI / Anthropic 两种协议下都原样透传。
+    `id` 用字符串传递：业务侧雪花 ID 有 19 位，以 JSON 数字形态经网关可能被按 float64 重编码而改值，字符串在 OpenAI / Anthropic 两种协议下都原样透传。
     """
 
     id: str = Field(description="候选内容 ID：逐字回抄候选列表中的 id 原值，不要改写")
@@ -183,11 +178,9 @@ class RecommendItem(BaseModel):
 
 
 class RecommendResult(BaseModel):
-    """推荐结果集合，items 需按相关度降序。"""
+    """推荐结果集合，`items` 需按相关度降序。"""
 
-    # items 不放默认值：带默认值的字段不会被写进 JSON Schema 的 required，工具调用时
-    # 模型就没有必须填它的义务——实测部分模型（尤其经转发网关时）只写 summary、
-    # 返回空 items，表现为「调用成功但零推荐」。字段顺序也放在最前，引导先生成列表。
+    # items 不放默认值：否则该字段不进 JSON Schema 的 required，模型可能只写 summary 返回空 items；字段置最前引导先生成列表。
     items: List[RecommendItem] = Field(description="按相关度降序的推荐列表，至少 1 条，不能为空")
     summary: str = Field(default="", description="整体推荐说明")
 
@@ -229,8 +222,7 @@ class MemoryOp(BaseModel):
 class MemoryUpdateResult(BaseModel):
     """LLM 输出的记忆维护操作列表。
 
-    让模型输出操作指令而非直接写库：每条可校验（key 是否存在、content 是否为空），
-    失败也不会污染已有记忆。
+    让模型输出操作指令而非直接写库：每条可校验，失败也不会污染已有记忆。
     """
 
     ops: List[MemoryOp] = Field(default_factory=list, description="本轮需要执行的记忆维护操作；无长期有效信息时为空列表或仅一条 none")
@@ -239,8 +231,7 @@ class MemoryUpdateResult(BaseModel):
 class McpServerUpsert(BaseModel):
     """MCP 服务配置的新增 / 更新请求体（管理员接口）。
 
-    传输协议三选一：``streamable_http`` / ``sse`` 填 ``url``（可带 ``headers``），
-    ``stdio`` 填 ``command`` + ``args``（可带 ``env``）；组合约束在路由层校验。
+    传输协议三选一：`streamable_http` / `sse` 填 `url`（可带 `headers`），`stdio` 填 `command` + `args`（可带 `env`）；组合约束在路由层校验。
     """
 
     name: str = Field(min_length=1, max_length=64, description="服务名称（唯一，管理页与日志展示用）")
@@ -258,8 +249,8 @@ class McpServerUpsert(BaseModel):
 class SkillUpsert(BaseModel):
     """Skill 技能包的新增 / 更新请求体（管理员接口，标准 Agent Skills 范式）。
 
-    落地为 ``skills/<name>/SKILL.md``：``name`` + ``description`` 写入 YAML frontmatter，
-    ``content`` 是 Markdown 正文；``description`` 是技能选择的唯一依据，须单行说明「做什么 + 何时用」。
+    落地为 `skills/<name>/SKILL.md`：`name` + `description` 写入 YAML frontmatter，`content` 是 Markdown 正文；
+    `description` 是技能选择的唯一依据，须单行说明「做什么 + 何时用」。
     """
 
     name: str = Field(min_length=1, max_length=64, description="技能名（hyphen-case，如 petcare-calc），同时是目录名与唯一标识")
@@ -271,8 +262,7 @@ class SkillUpsert(BaseModel):
 class ModelItem(BaseModel):
     """供应商下的一个模型（「Provider + Model」两级结构里的 Model 层）。
 
-    同一供应商的模型共享协议 / Base URL / Key，只有模型 ID 与能力不同；
-    因此切换模型只需要改一个指针，不必重复填凭证。
+    同一供应商的模型共享协议 / Base URL / Key，切换模型只需改一个指针，不必重复填凭证。
     """
 
     id: str = Field(min_length=1, max_length=128,
@@ -287,9 +277,8 @@ class ModelItem(BaseModel):
 class ModelProviderUpsert(BaseModel):
     """模型供应商的新增 / 更新请求体（管理员接口）。
 
-    ``protocol`` 决定 Base URL 与 SDK：``openai`` 走 ``/chat/completions``（地址一般带 ``/v1``），
-    ``anthropic`` 走 ``/v1/messages``（地址一般不带 ``/v1``）。更新时 ``apiKey`` 留空表示沿用原 Key，
-    避免管理页把脱敏后的掩码当成新 Key 提交。
+    `protocol` 决定 Base URL 与 SDK：`openai` 走 `/chat/completions`（地址一般带 `/v1`），`anthropic` 走 `/v1/messages`（地址一般不带 `/v1`）；
+    更新时 `apiKey` 留空表示沿用原 Key，避免管理页把脱敏后的掩码当成新 Key 提交。
     """
 
     name: str = Field(min_length=1, max_length=64, description="供应商名称（唯一，管理页展示用）")

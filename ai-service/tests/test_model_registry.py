@@ -1,8 +1,4 @@
-"""模型注册表的纯逻辑测试（不联网、不连库）。
-
-覆盖三处最容易回归的地方：Base URL 规整（两家 SDK 语义不同）、Key 脱敏，
-以及「数据库生效模型 → .env 兜底」的解析顺序。
-"""
+"""模型注册表的纯逻辑测试（不联网、不连库）：Base URL 规整、Key 脱敏与「生效模型 → .env 兜底」解析顺序。"""
 
 import asyncio
 import unittest
@@ -146,7 +142,7 @@ class ResolveTest(unittest.TestCase):
 
 
 class IsConfiguredTest(unittest.TestCase):
-    """``settings.is_mock`` 依赖它判断「有没有可用的模型」。"""
+    """`settings.is_mock` 依赖它判断「有没有可用的模型」。"""
 
     def setUp(self):
         mr._cache = None

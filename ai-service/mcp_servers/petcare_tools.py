@@ -1,16 +1,7 @@
-"""PetVerse 养宠实用计算 MCP 服务（stdio）。
+"""PetVerse 养宠实用计算 MCP 服务（stdio）：年龄换算、喂食量、饮水量与有毒食物初筛。
 
-为 AI 养宠顾问补充内置工具没有的「确定性养护计算」能力：宠物年龄换算、每日喂食量
-（RER/MER 兽医公式）、每日饮水量、常见有毒食物风险初筛。全部为只读计算，无副作用、
-无网络依赖、不读取用户数据，可安全地交给模型按需调用。
-
-运行（需安装 mcp 包，即 requirements.txt 里的 langchain-mcp-adapters 会带入）：
-    python mcp_servers/petcare_tools.py
-
-在「AI 扩展管理」页注册：传输选 Stdio，命令填装了 mcp 的 Python 解释器绝对路径，
-参数填本脚本绝对路径（每行一个）。注册启用后，对话 Agent 即可调用下列工具。
-
-计算口径均为常见兽医参考公式，结果仅作养护参考，不能替代兽医诊断。
+只读计算，无副作用、无网络依赖、不读取用户数据；在「AI 扩展管理」页以 Stdio 传输注册本脚本
+（需 `mcp` 包）后，对话 Agent 即可调用。口径为常见兽医参考公式，结果仅作养护参考，不能替代兽医诊断。
 """
 
 from typing import Annotated, Literal, Optional
@@ -34,8 +25,6 @@ def _norm_species(species: str) -> str:
     raise ValueError("species 仅支持「猫」或「狗」")
 
 
-# ---------------- 年龄换算 ----------------
-
 _DOG_SIZE_STEP = {"小型": 4, "中型": 5, "大型": 6, "巨型": 7}
 
 
@@ -43,7 +32,7 @@ def _age_to_human(species: str, age_years: float, dog_size: str) -> dict:
     if age_years < 0:
         raise ValueError("age_years 不能为负")
     if species == "猫":
-        # 猫：第 1 年≈15 岁，第 2 年≈+9（2 岁≈24），之后每年 +4。
+        # 猫：1 岁≈人类 15 岁，2 岁≈24 岁，之后每年 +4 岁
         if age_years <= 1:
             human = age_years * 15
         elif age_years <= 2:
@@ -83,9 +72,7 @@ def pet_age_to_human(
     return _age_to_human(_norm_species(species), age_years, dog_size)
 
 
-# ---------------- 每日喂食量（RER / MER） ----------------
-
-# 维持能量需求系数（MER = RER × 系数），按物种 / 生命阶段 / 是否绝育取值。
+# MER = RER × 系数，按物种 / 生命阶段 / 是否绝育取值。
 _MER_FACTORS = {
     "狗": {"幼年": 2.0, "成年": {True: 1.6, False: 1.8}, "老年": 1.4},
     "猫": {"幼年": 2.5, "成年": {True: 1.2, False: 1.4}, "老年": 1.1},
@@ -140,9 +127,6 @@ def daily_feeding_amount(
     return _feeding(_norm_species(species), weight_kg, life_stage, neutered, food_kcal_per_g)
 
 
-# ---------------- 每日饮水量 ----------------
-
-
 def _water(species: str, weight_kg: float) -> dict:
     if weight_kg <= 0:
         raise ValueError("weight_kg 必须大于 0")
@@ -167,9 +151,7 @@ def daily_water_intake(
     return _water(_norm_species(species), weight_kg)
 
 
-# ---------------- 有毒食物风险初筛 ----------------
-
-# 巧克力按类型的可可碱含量（mg/g，取常见中值）。
+# 巧克力按类型的可可碱含量（mg/g，取常见中值）
 _CHOCOLATE_MG_PER_G = {"白巧克力": 0.25, "牛奶巧克力": 2.0, "黑巧克力": 8.0, "可可粉": 20.0}
 
 
@@ -206,7 +188,7 @@ def _toxic_risk(species: str, food: str, weight_kg: float, amount_g: Optional[fl
         return base
 
     if any(k in f for k in ("巧克力", "chocolate", "可可", "cocoa")):
-        # 类型优先用调用方显式给出的 choc_type；非法值回落黑巧克力（按最不利情形估算）。
+        # 非法类型回落黑巧克力，按最不利情形估算
         choc_type = choc_type if choc_type in _CHOCOLATE_MG_PER_G else "黑巧克力"
         if amount_g is None:
             return wrap({"food": f"巧克力（{choc_type}）", "toxin": "可可碱", "riskLevel": "中",

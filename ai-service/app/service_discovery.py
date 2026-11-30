@@ -1,8 +1,7 @@
 """基于 Nacos 的下游服务发现与客户端负载均衡。
 
-微服务模式按逻辑服务名发现实例；单体模式把所有业务请求统一定位到
-``MONOLITH_SERVICE_NAME``，避免逐一发现 pet / space / shop 等不存在的服务名。
-两种模式都在健康实例间轮询，因此单体多实例与微服务多实例使用同一套分流逻辑。
+微服务模式按逻辑服务名发现实例，单体模式统一定位到 `MONOLITH_SERVICE_NAME`；
+两种模式都在健康实例间轮询，共享同一套分流逻辑。
 """
 
 import asyncio
@@ -20,15 +19,13 @@ _HTTP_TIMEOUT_SECONDS = 5
 
 
 class ServiceDiscoveryError(RuntimeError):
-    """Nacos 无法返回目标服务的健康实例。"""
+    """Nacos 无法返回目标服务的健康实例"""
 
 
 class NacosServiceDiscovery:
-    """带短 TTL 缓存和轮询游标的 Nacos 服务发现器。
+    """带短 TTL 缓存与轮询游标的 Nacos 服务发现器。
 
-    缓存避免每次业务请求都访问 Nacos；刷新失败时优先使用上一次成功获取的实例列表，
-    防止注册中心短暂抖动放大为全部业务调用失败。Nacos 明确返回空实例列表时不使用
-    旧缓存，避免继续访问已经下线或不健康的实例。
+    刷新失败沿用上次成功实例，防止注册中心抖动放大为业务全挂；Nacos 明确返回空列表时不使用旧缓存。
     """
 
     def __init__(self, server_addr: str, *, group: str = "DEFAULT_GROUP",
@@ -49,7 +46,7 @@ class NacosServiceDiscovery:
         self._cursors: Dict[str, int] = {}
 
     async def resolve(self, service_name: str) -> str:
-        """解析逻辑服务名并轮询选择一个健康实例的 HTTP 根地址。"""
+        """解析逻辑服务名并轮询选择一个健康实例的 HTTP 根地址"""
         target = self._target_service(service_name)
         instances = await self._get_instances(target)
         # 选取与游标推进之间没有 await，同一事件循环内不会交错，能保证连续请求轮换实例。
@@ -60,13 +57,13 @@ class NacosServiceDiscovery:
         return selected
 
     def _target_service(self, service_name: str) -> str:
-        """单体部署直接路由到单体服务名，其余部署保留逻辑服务名。"""
+        """单体部署直接路由到单体服务名，其余部署保留逻辑服务名"""
         if self._deploy_mode == "monolith":
             return self._monolith_service_name
         return service_name
 
     async def _get_instances(self, service_name: str) -> Tuple[str, ...]:
-        """读取实例缓存；过期后单飞刷新，网络失败时允许使用旧缓存。"""
+        """读取实例缓存；过期后单飞刷新，网络失败时允许沿用旧缓存"""
         cached = self._cache.get(service_name)
         if cached and time.monotonic() - cached[0] < self._cache_ttl:
             return cached[1]
@@ -96,7 +93,7 @@ class NacosServiceDiscovery:
             return tuple(instances)
 
     def _fetch_instances(self, service_name: str) -> List[str]:
-        """通过 Nacos OpenAPI 拉取健康且启用、权重大于零的实例。"""
+        """通过 Nacos OpenAPI 拉取健康、启用且权重大于零的实例"""
         params = {
             "serviceName": service_name,
             "groupName": self._group,

@@ -1,8 +1,6 @@
-"""健康评估报告与温层缓存的 PostgreSQL 存储。
+"""健康评估报告与温层缓存的 PostgreSQL 存储：`pet_health_report` 与 `ai_cache`。
 
-存放两类「可丢但有用」的数据——宠物健康评估历史（``pet_health_report``）与
-两级缓存中的**温层**（``ai_cache``，Redis 未命中时回落读取）。与 ``app.persistence``
-（会话与消息）分开，是因为两者的可靠性要求不同：会话历史要尽量保住，这里全部可降级。
+与 `app.persistence`（会话与消息）分开，是因为两者可靠性要求不同——这里的数据全部可降级。
 """
 
 import asyncio
@@ -18,17 +16,7 @@ _pool = None
 
 
 def _init_pool_sync():
-    """同步创建连接池（供 ``asyncio.to_thread`` 调用）。
-
-    与其它存储层的差别：这里 ``open(wait=True, timeout=5)``，启动时确认一次连通性，
-    使表结构缺失 / 认证错误能在启动阶段就暴露出来。
-
-    Returns:
-        已打开的连接池。
-
-    Raises:
-        Exception: 5 秒内连不上时抛出。
-    """
+    """同步创建连接池（供 `asyncio.to_thread` 调用），`open(wait=True)` 让连通性或认证问题在启动期就暴露。"""
     from psycopg_pool import ConnectionPool
 
     pool = ConnectionPool(
@@ -42,8 +30,7 @@ def _init_pool_sync():
 
 
 async def init() -> None:
-    """初始化连接池；失败时健康报告与温层缓存降级为不可用。
-    """
+    """初始化连接池；失败时健康报告与温层缓存降级为不可用。"""
     global _pool
     try:
         _pool = await asyncio.to_thread(_init_pool_sync)
@@ -55,8 +42,7 @@ async def init() -> None:
 
 
 async def close() -> None:
-    """关闭连接池。
-    """
+    """关闭连接池。"""
     global _pool
     if _pool is not None:
         try:
@@ -67,26 +53,14 @@ async def close() -> None:
 
 
 def available() -> bool:
-    """连接池是否已初始化。
-
-    Returns:
-        True 表示可以尝试读写。
-    """
+    """连接池是否已初始化，True 表示可以尝试读写。"""
     return _pool is not None
 
 
 async def _run(sql: str, params: tuple, fetch: bool = False):
-    """执行单条 SQL。
+    """执行单条 SQL，`fetch=True` 时返回查询结果行；连接池未初始化时返回 None。
 
-    Args:
-        sql: SQL 语句（``%s`` 占位符）。
-        fetch: True 时返回 ``fetchall()`` 结果。
-
-    Returns:
-        查询结果行列表；连接池未初始化或 ``fetch=False`` 时返回 None。
-
-    Raises:
-        Exception: 透传 psycopg 异常，由各业务函数捕获降级。
+    异常透传，由各业务函数捕获降级。
     """
     if _pool is None:
         return None
@@ -102,15 +76,7 @@ async def _run(sql: str, params: tuple, fetch: bool = False):
 
 async def save_health_report(user_id: int, pet_id: int, score: int,
                              level: str, payload: dict) -> None:
-    """保存一次健康评估结果。
-
-    只追加不更新：历史报告的价值在于可对比趋势，覆盖写会丢掉变化过程。
-
-    Args:
-        score: 综合评分（0-100）。
-        level: 评级（excellent / good / fair / warning）。
-        payload: 完整报告（落 ``payload`` JSONB，供回放）。
-    """
+    """保存一次健康评估结果（只追加不更新，便于对比趋势）；`payload` 落 JSONB 供回放。"""
     sql = ("INSERT INTO pet_health_report (user_id, pet_id, score, level, payload) "
            "VALUES (%s, %s, %s, %s, %s::jsonb)")
     try:
@@ -121,15 +87,7 @@ async def save_health_report(user_id: int, pet_id: int, score: int,
 
 
 async def list_health_reports(user_id: int, pet_id: int, limit: int = 10) -> List[dict]:
-    """查询宠物的历史健康报告（最近在前）。
-
-    Args:
-        user_id: 用户 ID（同时作为归属校验，防止越权查他人宠物）。
-        limit: 返回条数上限。
-
-    Returns:
-        报告列表（id / score / level / report / createTime）；失败时为空列表。
-    """
+    """查询宠物的历史健康报告（最近在前）；`user_id` 兼作归属校验，失败时返回空列表。"""
     sql = ("SELECT id, score, level, payload, "
            "EXTRACT(EPOCH FROM create_time)::bigint AS ts "
            "FROM pet_health_report WHERE user_id=%s AND pet_id=%s "
@@ -154,12 +112,8 @@ async def list_health_reports(user_id: int, pet_id: int, limit: int = 10) -> Lis
 
 
 async def cache_get(cache_key: str) -> Optional[dict]:
-    """读取温层缓存（仅返回未过期的行）。
-
-    Returns:
-        缓存值；不存在、已过期或读取失败时返回 None。
-    """
-    # 过期判断放在 SQL 里而不是取回后在 Python 里比时间：避免把过期数据带出数据库。
+    """读取温层缓存，仅返回未过期的行；不存在、过期或读取失败均返回 None。"""
+    # 过期判断放在 SQL 里，避免把过期数据带出数据库。
     sql = "SELECT payload FROM ai_cache WHERE cache_key=%s AND expire_time > NOW()"
     try:
         rows = await _run(sql, (cache_key,), fetch=True)
@@ -178,11 +132,7 @@ async def cache_get(cache_key: str) -> Optional[dict]:
 
 
 async def cache_set(cache_key: str, payload: dict, ttl_seconds: int) -> None:
-    """写入温层缓存（同键覆盖并刷新过期时间）。
-
-    Args:
-        ttl_seconds: 过期秒数；``<= 0`` 视为不缓存。
-    """
+    """写入温层缓存（同键覆盖并刷新过期时间），`ttl_seconds <= 0` 视为不缓存。"""
     if ttl_seconds <= 0:
         return
     sql = ("INSERT INTO ai_cache (cache_key, payload, expire_time) "
