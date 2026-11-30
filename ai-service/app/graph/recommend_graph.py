@@ -24,8 +24,9 @@ from app.schemas import RecommendResult
 logger = logging.getLogger(__name__)
 
 # 缓存版本号：调整召回/排序逻辑后手动 +1，可让旧结构缓存立即失效（避免上线后仍吐旧数据）。
-# v7：画像取数通道改走后端服务间令牌，修复「画像恒为空 → 只推热门」的缓存也要一并作废。
-_CACHE_VERSION = "v7"
+# v8：结构化输出统一为文本 JSON、重排改回字符串 ID 回传，修复长 ID 经网关被数字
+# 重编码后模型选择被整体丢弃、全线退化为启发式的问题。
+_CACHE_VERSION = "v8"
 
 # ── 召回规模参数 ──────────────────────────────────────────────────────────
 # 关键词数量直接决定并发请求数：首页商品每词 6 条、动态每词 4 条；商城商品每词 10 条。
@@ -521,7 +522,9 @@ async def rerank(state: RecommendState) -> Dict[str, Any]:
     own_words = state.get("own_words") or []
     top_n = _top_n(state.get("scene", "home"))
     profile_text = _profile_digest(profile)
-    # 只给模型 id / 标题 / 分类：给全量字段既浪费上下文，也容易诱导模型复述商品详情。
+    # 只给模型 type / 字符串 ID / 标题 / 分类：给全量字段既浪费上下文，也容易诱导模型复述商品详情。
+    # ID 以字符串下发并要求逐字回抄——19 位雪花号若以 JSON 数字形态经过网关，
+    # 可能被按 float64 重编码而改值，字符串形态在两种协议下都原样透传。
     cand_text = "\n".join(
         f"- [{c['type']}] id={c['id']} 标题：{c['title']} 分类：{c.get('category','')}"
         for c in candidates)
@@ -534,11 +537,14 @@ async def rerank(state: RecommendState) -> Dict[str, Any]:
         "具体信息（宠物名字、物种、最近买过什么），不要写成放到谁身上都适用的万能话术。"
         "硬性要求：只推与用户所养物种相关的内容，其他物种的专属内容一律不选（例如只养花枝鼠"
         "的用户，不要出现猫爬架、猫砂、逗猫棒）；候选里确实没有合适内容时就少推几条，宁缺毋滥。"
-        "只能使用候选列表中出现过的 id，不要编造。"
+        "只能使用候选列表中出现过的 id（字符串原样逐字回抄，不要改写），不要编造。"
     )
     user_prompt = f"{scene_hint}{species_hint}\n\n用户画像：\n{profile_text}\n\n候选内容（已按相关度从高到低排列）：\n{cand_text}"
     try:
         result: RecommendResult = await astructured_invoke(RecommendResult, system_prompt, user_prompt)
+        if not result.items:
+            logger.info("推荐重排：模型未挑选任何候选，降级为启发式排序")
+            return _heuristic_rank(state)
         items = _merge_items(result.items, candidates,
                              set(state.get("own_groups") or []), state.get("own_words") or [],
                              top_n)
@@ -652,7 +658,7 @@ def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[
     ``top_n``——模型经常只给出 3~5 条，补齐能保证推荐流不会显得空。
 
     Args:
-        model_items: 模型输出的 ``RecommendItem`` 列表。
+        model_items: 模型输出的 ``RecommendItem`` 列表（``id`` 为候选 ID 字符串）。
         candidates: 候选池（已按相关度降序）。
         top_n: 对外条数上限（随场景变化，见 ``_top_n``）。
 
@@ -662,14 +668,19 @@ def _merge_items(model_items, candidates: List[Dict[str, Any]], own_groups: Set[
     index = {_identity(c["type"], c["id"]): c for c in candidates if c.get("id") is not None}
     merged = []
     picked: Set[Tuple[str, str]] = set()
+    dropped = 0
     for mi in model_items:
         key = _identity(mi.type, mi.id)
         cand = index.get(key)
-        # 三种情况一律丢弃：id 不存在（模型编造）、重复、物种不合规（模型没遵守硬约束）。
+        # 三种情况一律丢弃：id 不存在（模型编造 / 改写）、重复、物种不合规（模型没遵守硬约束）。
         if cand is None or key in picked or _is_off_species(cand, own_groups):
+            dropped += 1
             continue
         picked.add(key)
         merged.append(_to_item(cand, mi.reason, float(mi.score)))
+    if dropped:
+        logger.info("推荐重排：模型挑中 %d 条，丢弃 %d 条（id 未匹配/重复/物种过滤）",
+                    len(model_items), dropped)
     for cand in candidates:
         if len(merged) >= top_n:
             break

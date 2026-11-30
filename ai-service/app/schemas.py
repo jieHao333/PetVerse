@@ -3,12 +3,13 @@
 两类模型同名同义（如 ``PetHealthReport`` 既是输出 schema 也是接口返回体），放一起避免漂移。
 
 注意：字段上的 ``description`` 不只是文档——带 description 的模型会经 ``model_json_schema()``
-注入提示词（见 ``app.llm._json_mode_hint``），改写这些文案会直接影响模型输出质量，勿随意精简。
+注入提示词（见 ``app.llm.astructured_invoke`` 下发的 schema），改写这些文案会直接影响
+模型输出质量，勿随意精简。
 """
 
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PetInfo(BaseModel):
@@ -163,12 +164,22 @@ class ReviewSummary(BaseModel):
 
 
 class RecommendItem(BaseModel):
-    """单条推荐结果。"""
+    """单条推荐结果（LLM 重排输出）。
 
-    id: int = Field(description="候选内容 ID（商品或动态，取自候选列表）")
+    id 用字符串传递：业务侧雪花 ID 有 19 位，以 JSON 数字形态经过网关时可能被按
+    float64 重编码而改值；字符串在 OpenAI / Anthropic 两种协议下都原样透传。
+    """
+
+    id: str = Field(description="候选内容 ID：逐字回抄候选列表中的 id 原值，不要改写")
     type: Literal["product", "space"] = Field(description="推荐类型：product 商品 / space 动态")
     reason: str = Field(description="推荐理由，结合用户画像，不超过 30 字")
     score: float = Field(default=0.5, description="推荐相关度 0-1")
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def _id_to_str(cls, value):
+        """模型偶尔把 id 写成 JSON 数字，统一转成字符串再参与匹配。"""
+        return value if isinstance(value, str) else str(value)
 
 
 class RecommendResult(BaseModel):

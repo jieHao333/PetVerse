@@ -41,6 +41,7 @@ _cache: Optional[Tuple[float, "RuntimeModel"]] = None
 _load_lock = asyncio.Lock()
 # 客户端缓存：(配置签名, 客户端)。签名变化即重建，切模型时不需要显式清理。
 _chat_client: Optional[Tuple[tuple, Any]] = None
+_oneshot_client: Optional[Tuple[tuple, Any]] = None
 _vision_client: Optional[Tuple[tuple, Any]] = None
 
 
@@ -262,16 +263,6 @@ def is_configured() -> bool:
     return bool(settings.LLM_API_KEY.strip() and settings.LLM_MODEL.strip())
 
 
-def protocol() -> str:
-    """当前协议（结构化输出等分支按它选择实现方式）。
-
-    Returns:
-        ``openai`` / ``anthropic``；未解析前按 OpenAI 兼容处理。
-    """
-    cfg = _cached()
-    return cfg.protocol if cfg else PROTOCOL_OPENAI
-
-
 def _env_vision_configured() -> bool:
     """``.env`` 里是否单独配了视觉模型（三项齐全）。"""
     return bool(settings.LLM_VISION_MODEL.strip()
@@ -376,6 +367,27 @@ async def chat_client():
         return _chat_client[1]
     client = _build_client(cfg, streaming=True, timeout=60.0)
     _chat_client = (sig, client)
+    return client
+
+
+async def oneshot_client():
+    """取（并缓存）非流式客户端：结构化输出与一次性文本调用专用。
+
+    不能复用 ``chat_client``：它强制 ``streaming=True``（对话链路要 SSE 逐字下发）。
+    部分 Anthropic 兼容网关对流式工具调用的分片（``input_json_delta``）组装有缺陷，
+    会返回 200 但工具参数为空；结构化调用改走非流式请求可绕开这类网关 bug。
+
+    Returns:
+        LangChain 聊天模型实例（``streaming=False``）。
+    """
+    global _oneshot_client
+    cfg = await current()
+    sig = cfg.signature(streaming=False)
+    if _oneshot_client is not None and _oneshot_client[0] == sig:
+        return _oneshot_client[1]
+    # 非流式要等完整生成，超时放宽到 90s（商城场景一次要出 14 条推荐）
+    client = _build_client(cfg, streaming=False, timeout=90.0)
+    _oneshot_client = (sig, client)
     return client
 
 
