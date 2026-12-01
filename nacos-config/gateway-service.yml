@@ -55,6 +55,17 @@ spring:
             - Path=/api/remark/**
           filters:
             - StripPrefix=1
+        # 优惠券路径兼容：前端（单体版与微服务版共用同一份构建产物）把优惠券接口写在 /shop/** 下，
+        # 而微服务版这些接口实际在 promotion-service 的 /promotion/** 下。
+        # 这里做前缀重写，避免改前端（前端一改，单体版部署就废了）。
+        # 必须声明在下方 shop-service 的 /api/shop/** 之前：网关按声明顺序匹配，先命中先生效。
+        - id: promotion-service-coupon-compat
+          uri: lb://promotion-service
+          predicates:
+            - Path=/api/shop/coupons/**,/api/shop/admin/coupons/**,/api/shop/admin/coupon-codes/**,/api/shop/user-coupons/**
+          filters:
+            # /api/shop/coupons/list -> /promotion/coupons/list，其余子路径同理
+            - RewritePath=/api/shop/(?<segment>.*), /promotion/$\{segment}
         - id: shop-service
           uri: lb://shop-service
           predicates:
@@ -99,6 +110,7 @@ auth:
     /api/shop/review/page,
     /api/shop/review/reply/page,
     /api/shop/review/summary/*,
+    /api/shop/coupons/list,
     /api/promotion/coupons/list
 
 petverse:

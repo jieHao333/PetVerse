@@ -88,6 +88,14 @@
             <artifactId>lombok</artifactId>
             <scope>provided</scope>
         </dependency>
+        <!-- Seata 客户端：仅用于 XID 跨服务透传（Feign 请求头 + MVC 入站绑定）。
+             设为 optional，只有真正引入 Seata 的服务（shop/promotion）才会带到运行时，
+             其余服务不受影响；相关配置类由 @ConditionalOnClass 兜底关闭 -->
+        <dependency>
+            <groupId>org.apache.seata</groupId>
+            <artifactId>seata-spring-boot-starter</artifactId>
+            <optional>true</optional>
+        </dependency>
     </dependencies>
 
 </project>

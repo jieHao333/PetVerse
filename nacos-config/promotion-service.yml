@@ -62,3 +62,31 @@ mybatis-plus:
 jwt:
   # 与 user-service 保持一致；生产环境请通过环境变量 JWT_SECRET 覆盖此开发默认值
   secret: ${JWT_SECRET:***********************}
+
+# ---------- Seata 分布式事务 ----------
+# 本服务只作为 RM 参与 shop-service 发起的下单全局事务（核销优惠券），不发起全局事务。
+# tx-service-group / vgroup-mapping / grouplist 必须与 shop-service 完全一致，
+# 否则两边连的是不同 TC 或不同事务分组，XID 无法被同一次全局事务识别。
+seata:
+  enabled: ${SEATA_ENABLED:true}
+  application-id: promotion-service
+  tx-service-group: petverse_tx_group
+  service:
+    vgroup-mapping:
+      petverse_tx_group: default
+    grouplist:
+      default: ${SEATA_SERVER_ADDR:127.0.0.1:8091}
+  registry:
+    type: file
+  config:
+    type: file
+  data-source-proxy-mode: AT
+  client:
+    rm:
+      report-success-enable: false
+      table-meta-check-enable: false
+    undo:
+      data-validation: true
+      log-serialization: jackson
+      log-table: undo_log
+      only-care-update-columns: true

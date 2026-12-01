@@ -47,6 +47,12 @@
             <artifactId>mysql-connector-j</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <!-- Seata：作为 RM 参与 shop-service 发起的下单全局事务。
+             本服务不发起全局事务，只需要客户端与 undo_log 表即可被回滚 -->
+        <dependency>
+            <groupId>org.apache.seata</groupId>
+            <artifactId>seata-spring-boot-starter</artifactId>
+        </dependency>
         <!-- Redis：优惠券发放信息缓存、领券/兑换 Lua 原子校验、兑换码序列号与 BitMap 标记 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

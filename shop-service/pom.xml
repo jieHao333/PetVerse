@@ -52,6 +52,12 @@
             <artifactId>mysql-connector-j</artifactId>
             <scope>runtime</scope>
         </dependency>
+        <!-- Seata：下单时本地扣库存/建单与 promotion-service 核销优惠券组成一个全局事务，
+             任一分支失败由 TC 统一回滚（TM + RM 均在本服务，数据源由 Seata 自动代理） -->
+        <dependency>
+            <groupId>org.apache.seata</groupId>
+            <artifactId>seata-spring-boot-starter</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.projectlombok</groupId>
             <artifactId>lombok</artifactId>

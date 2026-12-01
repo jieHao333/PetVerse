@@ -36,6 +36,7 @@ import com.my.petverse.shop.service.MerchantService;
 import com.my.petverse.shop.service.OrderService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.seata.spring.annotation.GlobalTransactional;
 import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -110,6 +111,7 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
     private static final SecureRandom RANDOM = new SecureRandom();
 
     @Override
+    @GlobalTransactional(name = "petverse:order:create", rollbackFor = Exception.class)
     @Transactional(rollbackFor = Exception.class)
     public OrderVO createOrder(Long userId, OrderCreateDTO dto) {
         // 请求内的重复条目先去重，避免同一购物车条目被重复扣减库存
@@ -153,6 +155,7 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
     }
 
     @Override
+    @GlobalTransactional(name = "petverse:order:buy-now", rollbackFor = Exception.class)
     @Transactional(rollbackFor = Exception.class)
     public OrderVO buyNow(Long userId, OrderBuyNowDTO dto) {
         // 校验商品有效性与店铺营业状态（与购物车结算同一套规则）

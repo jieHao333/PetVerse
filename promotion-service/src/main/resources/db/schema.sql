@@ -96,3 +96,21 @@ CREATE TABLE IF NOT EXISTS exchange_code
     KEY idx_target_status (exchange_target_id, status)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='兑换码';
+
+-- =============================================================
+-- Seata AT 模式回滚日志表
+-- 本服务不发起全局事务，但作为 RM 参与 shop-service 的下单全局事务：
+-- user_coupon 的核销写入会在这里留镜像，主事务回滚时据此把券恢复为未使用。
+-- =============================================================
+CREATE TABLE IF NOT EXISTS undo_log
+(
+    branch_id     BIGINT       NOT NULL COMMENT '分支事务ID',
+    xid           VARCHAR(128) NOT NULL COMMENT '全局事务ID',
+    context       VARCHAR(128) NOT NULL COMMENT 'undo_log 序列化方式上下文',
+    rollback_info LONGBLOB     NOT NULL COMMENT '回滚信息（行前后镜像）',
+    log_status    INT          NOT NULL COMMENT '状态 0-正常 1-已回滚',
+    log_created   DATETIME(6)  NOT NULL COMMENT '创建时间',
+    log_modified  DATETIME(6)  NOT NULL COMMENT '修改时间',
+    UNIQUE KEY ux_undo_log (xid, branch_id)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='Seata AT 回滚日志';

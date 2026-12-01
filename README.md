@@ -371,6 +371,11 @@ AI 能力由独立的 Python 服务承载：FastAPI 提供 SSE 流式接口，La
 | `/api/data/**` | data-service |
 | `/api/ai/**` | ai-service |
 
+> **优惠券路径例外**：前端把优惠券接口写成 `/api/shop/coupons/**`、`/api/shop/user-coupons/**`、
+> `/api/shop/admin/coupons/**`、`/api/shop/admin/coupon-codes/**`（与单体版保持一致，同一份前端产物两种部署共用），
+> 而这些接口实际在 promotion-service 的 `/promotion/**` 下。网关里有一条 `promotion-service-coupon-compat`
+> 路由做前缀重写（必须声明在 `shop-service` 路由之前），因此这四个前缀虽然写着 `shop`，实际落到 promotion-service。
+
 统一响应：
 
 ```json

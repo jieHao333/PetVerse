@@ -37,6 +37,9 @@
         <jjwt.version>0.12.7</jjwt.version>
         <aliyun-oss.version>3.18.1</aliyun-oss.version>
         <redisson.version>3.27.2</redisson.version>
+        <!-- Seata 2.5.0：Apache 版（groupId 已由 io.seata 迁移为 org.apache.seata），
+             自带 Spring Boot 3 的 AutoConfiguration.imports，兼容 JDK 21 -->
+        <seata.version>2.5.0</seata.version>
     </properties>
 
     <dependencyManagement>
@@ -109,6 +112,14 @@
                 <groupId>org.redisson</groupId>
                 <artifactId>redisson</artifactId>
                 <version>${redisson.version}</version>
+            </dependency>
+            <!-- Seata AT 模式客户端：分布式事务（下单扣库存 + 跨服务核销优惠券）。
+                 注意 groupId 为 org.apache.seata，不要与 SCA BOM 里 io.seata 的旧 starter 混用，
+                 两者包名不同（org.apache.seata.* vs io.seata.*），同时引入会类冲突 -->
+            <dependency>
+                <groupId>org.apache.seata</groupId>
+                <artifactId>seata-spring-boot-starter</artifactId>
+                <version>${seata.version}</version>
             </dependency>
         </dependencies>
     </dependencyManagement>

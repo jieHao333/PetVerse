@@ -81,3 +81,45 @@ aliyun:
     access-key-id: ${OSS_ACCESS_KEY_ID:***********************}
     access-key-secret: ${OSS_ACCESS_KEY_SECRET:***********************}
     bucket-name: ${OSS_BUCKET_NAME:petverse-me}
+
+# ---------- Seata 分布式事务 ----------
+# 本服务既是下单全局事务的发起方（TM），也是库存/订单写入的参与者（RM）。
+# 注册与配置都用 file 方式：TC 单实例部署时最省事，地址直接由 grouplist 给出，
+# 不依赖 Nacos 下发的 TC 实例 IP（容器 IP 在宿主机上不可路由，本地起服务会连不上）。
+# 后续要部署 TC 集群时，把 registry/config 改成 nacos 方式即可（见 docs/Seata接入方案.md）。
+seata:
+  # 总开关：本地没有 TC 时置为 false，@GlobalTransactional 自动退化为本地事务，功能不受影响
+  enabled: ${SEATA_ENABLED:true}
+  application-id: shop-service
+  # 事务分组名，必须与 vgroup-mapping 的键、以及服务端部署的 vgroup 一致
+  tx-service-group: petverse_tx_group
+  service:
+    vgroup-mapping:
+      petverse_tx_group: default
+    # TC 地址：容器内用 seata-server:8091（compose 注入 SEATA_SERVER_ADDR），本机开发默认 127.0.0.1:8091
+    grouplist:
+      default: ${SEATA_SERVER_ADDR:127.0.0.1:8091}
+  registry:
+    type: file
+  config:
+    type: file
+  # AT 模式：业务无侵入，靠 undo_log 的前后镜像自动生成反向 SQL
+  data-source-proxy-mode: AT
+  client:
+    tm:
+      # 提交/回滚的重试次数，TC 短暂不可用时靠重试收敛，避免直接失败
+      commit-retry-count: 5
+      rollback-retry-count: 5
+    rm:
+      # 分支注册结果不回报 TM，减少一次 RPC（失败时以 TC 侧状态为准）
+      report-success-enable: false
+      # 关闭表元数据校验：表结构变更后不必重启客户端
+      table-meta-check-enable: false
+    undo:
+      # 回滚前校验数据是否被其他事务改过，避免脏回滚
+      data-validation: true
+      # 用 jackson 序列化回滚镜像，不额外引入 kryo/fst 依赖
+      log-serialization: jackson
+      log-table: undo_log
+      # 只记录被更新的列，减小 undo_log 体积
+      only-care-update-columns: true

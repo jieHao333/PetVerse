@@ -192,3 +192,23 @@ CREATE TABLE IF NOT EXISTS shop_order_item
     KEY idx_order_id (order_id)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='订单明细';
+
+-- =============================================================
+-- Seata AT 模式回滚日志表（全局事务的分支回滚依据）
+-- 本服务是下单全局事务的发起方（TM），同时也作为 RM 记录库存与订单的写入；
+-- 表结构必须与 Seata 官方 client 脚本一致，字段名不可改动。
+-- 业务表不需要任何改造：Seata 在执行 SQL 时自动记录前后镜像到这里，
+-- 全局回滚时按镜像生成反向 SQL。
+-- =============================================================
+CREATE TABLE IF NOT EXISTS undo_log
+(
+    branch_id     BIGINT       NOT NULL COMMENT '分支事务ID',
+    xid           VARCHAR(128) NOT NULL COMMENT '全局事务ID',
+    context       VARCHAR(128) NOT NULL COMMENT 'undo_log 序列化方式上下文',
+    rollback_info LONGBLOB     NOT NULL COMMENT '回滚信息（行前后镜像）',
+    log_status    INT          NOT NULL COMMENT '状态 0-正常 1-已回滚',
+    log_created   DATETIME(6)  NOT NULL COMMENT '创建时间',
+    log_modified  DATETIME(6)  NOT NULL COMMENT '修改时间',
+    UNIQUE KEY ux_undo_log (xid, branch_id)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='Seata AT 回滚日志';
