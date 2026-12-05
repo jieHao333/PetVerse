@@ -337,7 +337,8 @@ public class MerchantServiceImpl extends ServiceImpl<MerchantMapper, Merchant> i
     /** 本地兜底降级用户角色，异常不向外抛出，避免影响定时清理任务后续批次 */
     private void downgradeRoleSafely(Long userId) {
         try {
-            Result<Boolean> result = userFeignClient.upgradeRole(userId, UserRole.USER.name());
+            // 只回收 MERCHANT 角色，保留 USER 基础身份与其他角色（如管理员仍保留 ADMIN）
+            Result<Boolean> result = userFeignClient.removeRole(userId, UserRole.MERCHANT.name());
             if (result == null || result.getCode() != ResultCode.SUCCESS.getCode()) {
                 log.warn("兜底降级商家角色失败，需人工检查，userId={}, result={}", userId, result);
             }

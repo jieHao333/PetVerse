@@ -55,6 +55,9 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
     /** 商家角色编码 */
     private static final String ROLE_MERCHANT = "MERCHANT";
 
+    /** 多角色分隔符（user.role 以逗号分隔存储多个角色，如 "USER,ADMIN"） */
+    private static final String ROLE_SEPARATOR = ",";
+
     private final JwtUtil jwtUtil;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -119,23 +122,24 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
             return unauthorized(exchange, "登录已失效，请重新登录");
         }
         // 管理端接口仅限管理员访问（角色取自令牌签发时刻，变更角色后需重新登录）
-        if (path.startsWith("/api/shop/admin") && !ROLE_ADMIN.equals(role)) {
+        if (path.startsWith("/api/shop/admin") && !hasRole(role, ROLE_ADMIN)) {
             return forbidden(exchange, "无管理员权限，若刚变更角色请退出后重新登录");
         }
         // 优惠券管理端接口仅限管理员访问
-        if (path.startsWith("/api/promotion/admin") && !ROLE_ADMIN.equals(role)) {
+        if (path.startsWith("/api/promotion/admin") && !hasRole(role, ROLE_ADMIN)) {
             return forbidden(exchange, "无管理员权限，若刚变更角色请退出后重新登录");
         }
         // 数据中台管理端接口仅限管理员访问
-        if (path.startsWith("/api/data/admin") && !ROLE_ADMIN.equals(role)) {
+        if (path.startsWith("/api/data/admin") && !hasRole(role, ROLE_ADMIN)) {
             return forbidden(exchange, "无管理员权限，若刚变更角色请退出后重新登录");
         }
         // AI 扩展管理端接口（MCP / Skill 配置）仅限管理员访问
-        if (path.startsWith("/api/ai/admin") && !ROLE_ADMIN.equals(role)) {
+        if (path.startsWith("/api/ai/admin") && !hasRole(role, ROLE_ADMIN)) {
             return forbidden(exchange, "无管理员权限，若刚变更角色请退出后重新登录");
         }
-        // 商家端接口仅限商家/管理员访问
-        if (path.startsWith("/api/shop/merchant") && !ROLE_MERCHANT.equals(role) && !ROLE_ADMIN.equals(role)) {
+        // 商家端接口仅限商家/管理员访问（拥有任一角色即可，不要求单一角色）
+        if (path.startsWith("/api/shop/merchant")
+                && !hasRole(role, ROLE_MERCHANT) && !hasRole(role, ROLE_ADMIN)) {
             return forbidden(exchange, "无商家权限，若刚通过入驻审批请退出后重新登录");
         }
         // 透传用户ID与角色给下游服务
@@ -152,6 +156,27 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
             return null;
         }
         return authorization.substring(BEARER_PREFIX.length()).trim();
+    }
+
+    /**
+     * 判断角色串中是否包含指定角色。
+     * <p>
+     * 网关模块不依赖 petverse-common，因此在此本地实现：user.role 以逗号分隔存储多角色
+     * （如 "USER,ADMIN"），只要其中任一角色匹配即视为拥有该角色
+     *
+     * @param roles  逗号分隔的角色串
+     * @param target 目标角色编码
+     */
+    private boolean hasRole(String roles, String target) {
+        if (!StringUtils.hasText(roles) || !StringUtils.hasText(target)) {
+            return false;
+        }
+        for (String part : roles.split(ROLE_SEPARATOR)) {
+            if (target.equals(part.trim())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 判断路径是否命中白名单（支持前缀匹配） */

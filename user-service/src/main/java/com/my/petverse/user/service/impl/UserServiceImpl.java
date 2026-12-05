@@ -214,19 +214,36 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User> implements Us
         return filename.substring(index).toLowerCase();
     }
 
-    /** 升级用户角色（内部接口，供 shop-service 商家入驻审批通过后调用） */
+    /** 追加用户角色（内部接口，供 shop-service 商家入驻审批通过后调用） */
     @Override
     public boolean upgradeRole(Long userId, String role) {
         User user = getById(userId);
         if (user == null) {
             throw new BusinessException(ResultCode.NOT_FOUND, "用户不存在");
         }
-        // 仅允许升级为合法角色，且禁止通过此接口提升为管理员
+        // 禁止通过此接口提升为管理员
         UserRole target = UserRole.of(role);
         if (target == UserRole.ADMIN) {
             throw new BusinessException(ResultCode.FORBIDDEN, "不允许升级为管理员");
         }
-        user.setRole(target.name());
+        // 追加角色而非覆盖：管理员开店后仍保留 ADMIN，商家也始终保留 USER 基础身份
+        user.setRole(UserRole.add(user.getRole(), target));
+        return updateById(user);
+    }
+
+    /** 移除用户角色（内部接口，供商家撤销身份/冷静期结束后调用） */
+    @Override
+    public boolean removeRole(Long userId, String role) {
+        User user = getById(userId);
+        if (user == null) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "用户不存在");
+        }
+        UserRole target = UserRole.of(role);
+        if (target == UserRole.ADMIN) {
+            throw new BusinessException(ResultCode.FORBIDDEN, "不允许移除管理员角色");
+        }
+        // 只移除指定角色，其他角色保留（如管理员撤销商家身份后仍是 ADMIN）
+        user.setRole(UserRole.remove(user.getRole(), target));
         return updateById(user);
     }
 

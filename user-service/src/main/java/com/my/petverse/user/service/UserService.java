@@ -75,11 +75,25 @@ public interface UserService extends IService<User> {
     UserVO uploadAvatar(Long userId, MultipartFile file);
 
     /**
-     * 升级用户角色（内部接口，供 shop-service 商家入驻审批通过后调用）
+     * 追加用户角色（内部接口，供 shop-service 商家入驻审批通过后调用）
+     * <p>
+     * 一个用户可拥有多个角色，本方法只追加不覆盖：
+     * 管理员开店后角色为 "USER,ADMIN,MERCHANT"，仍保留后台权限
      *
      * @param userId 用户ID
-     * @param role   目标角色（仅允许 USER/MERCHANT，禁止升级为 ADMIN）
+     * @param role   待追加角色（仅允许 USER/MERCHANT，禁止通过此接口提升为 ADMIN）
      * @return 是否成功
      */
     boolean upgradeRole(Long userId, String role);
+
+    /**
+     * 移除用户角色（内部接口，供商家撤销身份/冷静期结束后调用）
+     * <p>
+     * 只移除指定角色，其他角色保留；移除后若为空则回落为 USER
+     *
+     * @param userId 用户ID
+     * @param role   待移除角色（仅允许 USER/MERCHANT）
+     * @return 是否成功
+     */
+    boolean removeRole(Long userId, String role);
 }

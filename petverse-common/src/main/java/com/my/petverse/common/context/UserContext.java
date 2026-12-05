@@ -1,5 +1,6 @@
 package com.my.petverse.common.context;
 
+import com.my.petverse.common.enums.UserRole;
 import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.result.ResultCode;
 
@@ -13,7 +14,7 @@ public final class UserContext {
     /** 当前用户ID */
     private static final ThreadLocal<Long> USER_ID = new ThreadLocal<>();
 
-    /** 当前用户角色（USER/MERCHANT/ADMIN） */
+    /** 当前用户角色串（逗号分隔的多角色，如 "USER,ADMIN"） */
     private static final ThreadLocal<String> USER_ROLE = new ThreadLocal<>();
 
     private UserContext() {
@@ -34,9 +35,28 @@ public final class UserContext {
         return userId;
     }
 
-    /** 获取当前用户角色，未登录返回 null */
+    /** 获取当前用户角色串（逗号分隔的多角色），未登录返回 null */
     public static String getRole() {
         return USER_ROLE.get();
+    }
+
+    /**
+     * 判断当前用户是否拥有指定角色
+     *
+     * @param target 目标角色
+     * @return 是否拥有；USER 为所有人基础身份，未登录时为 false
+     */
+    public static boolean hasRole(UserRole target) {
+        String roles = USER_ROLE.get();
+        if (roles == null || roles.isBlank()) {
+            return false;
+        }
+        return UserRole.hasRole(roles, target);
+    }
+
+    /** 判断当前用户是否拥有指定角色（按角色名） */
+    public static boolean hasRole(String targetName) {
+        return hasRole(UserRole.of(targetName));
     }
 
     /** 获取当前用户ID，未登录返回 null（供定时任务、Feign 转发等非强登录场景使用） */

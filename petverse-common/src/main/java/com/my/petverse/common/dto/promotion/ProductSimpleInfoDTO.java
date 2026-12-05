@@ -18,6 +18,9 @@ public class ProductSimpleInfoDTO implements Serializable {
     /** 商品名称 */
     private String name;
 
+    /** 商品主图（活动页展示用） */
+    private String imageUrl;
+
     /** 商品分类：1-宠物用品 2-宠物食品 3-活体宠物 */
     private Integer category;
 }

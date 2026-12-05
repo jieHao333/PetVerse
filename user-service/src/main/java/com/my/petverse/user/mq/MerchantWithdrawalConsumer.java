@@ -66,8 +66,9 @@ public class MerchantWithdrawalConsumer {
             return;
         }
         try {
-            userService.upgradeRole(msg.getUserId(), UserRole.USER.name());
-            log.info("商家撤销冷静期结束，用户角色已降级为 USER，userId={}", msg.getUserId());
+            // 只回收 MERCHANT，保留 USER 基础身份与其他角色（管理员仍保留 ADMIN）
+            userService.removeRole(msg.getUserId(), UserRole.MERCHANT.name());
+            log.info("商家撤销冷静期结束，已回收 MERCHANT 角色，userId={}", msg.getUserId());
         } catch (BusinessException e) {
             // 业务异常（如用户已注销）不可通过重试恢复，记录日志后正常消费，避免无限重试
             log.warn("降级商家角色被业务拒绝，不再重试，userId={}, msg={}", msg.getUserId(), e.getMessage());

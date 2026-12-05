@@ -68,7 +68,7 @@ public class MerchantRoleConsumer {
         }
         try {
             userService.upgradeRole(msg.getUserId(), UserRole.MERCHANT.name());
-            log.info("商家入驻审批通过，用户角色已升级为 MERCHANT，userId={}", msg.getUserId());
+            log.info("商家入驻审批通过，已追加 MERCHANT 角色，userId={}", msg.getUserId());
         } catch (BusinessException e) {
             // 业务异常（如用户已注销）不可通过重试恢复，记录日志后正常消费，避免无限重试
             log.warn("升级商家角色被业务拒绝，不再重试，userId={}, msg={}", msg.getUserId(), e.getMessage());

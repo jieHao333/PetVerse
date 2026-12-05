@@ -3,6 +3,7 @@ package com.my.petverse.shop.feign;
 import com.my.petverse.common.result.Result;
 import com.my.petverse.common.vo.user.UserVO;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -28,4 +29,8 @@ public interface UserFeignClient {
     /** 更新用户角色（内部接口，用于商家身份撤销后降级为普通用户） */
     @PutMapping("/user/internal/role")
     Result<Boolean> upgradeRole(@RequestParam("userId") Long userId, @RequestParam("role") String role);
+
+    /** 移除用户角色（内部接口）：商家撤销身份后回收 MERCHANT，保留其他角色 */
+    @DeleteMapping("/user/internal/role")
+    Result<Boolean> removeRole(@RequestParam("userId") Long userId, @RequestParam("role") String role);
 }

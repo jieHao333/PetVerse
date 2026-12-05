@@ -3,6 +3,7 @@ package com.my.petverse.data.controller;
 import com.my.petverse.common.context.UserContext;
 import com.my.petverse.common.dto.base.BasePageQuery;
 import com.my.petverse.common.dto.data.DataEventQueryDTO;
+import com.my.petverse.common.enums.UserRole;
 import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.result.PageResult;
 import com.my.petverse.common.result.Result;
@@ -103,7 +104,8 @@ public class DataBiController {
     }
 
     private void requireAdmin() {
-        if (!"ADMIN".equals(UserContext.getRole())) {
+        // 用户可拥有多角色（如 "USER,ADMIN"），按包含判断而非全等
+        if (!UserContext.hasRole(UserRole.ADMIN)) {
             throw new BusinessException(ResultCode.FORBIDDEN, "仅管理员可访问数据看板");
         }
     }

@@ -39,6 +39,7 @@ public class InternalProductController {
         ProductSimpleInfoDTO dto = new ProductSimpleInfoDTO();
         dto.setId(product.getId());
         dto.setName(product.getName());
+        dto.setImageUrl(product.getImageUrl());
         dto.setCategory(product.getCategory());
         return dto;
     }

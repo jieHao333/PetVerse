@@ -30,7 +30,10 @@ public class User extends BaseEntity {
     /** 账号状态：1-正常 0-禁用 */
     private Integer status;
 
-    /** 角色：USER-普通用户 MERCHANT-商家 ADMIN-管理员 */
+    /**
+     * 角色，逗号分隔可多角色，如 "USER"、"USER,MERCHANT"、"USER,ADMIN,MERCHANT"。
+     * 解析与判断统一走 {@link com.my.petverse.common.enums.UserRole#hasRole(String, UserRole)}
+     */
     private String role;
 
     /** 最近登录时间 */

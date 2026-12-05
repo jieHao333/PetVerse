@@ -8,18 +8,21 @@ import com.my.petverse.common.dto.promotion.ActivityFormDTO;
 import com.my.petverse.common.dto.promotion.ActivityItemFormDTO;
 import com.my.petverse.common.dto.promotion.ActivityPageQueryDTO;
 import com.my.petverse.common.dto.promotion.OrderProductDTO;
+import com.my.petverse.common.dto.promotion.ProductSimpleInfoDTO;
 import com.my.petverse.common.entity.promotion.Activity;
 import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.enums.ActivityStatus;
 import com.my.petverse.common.enums.ActivityType;
 import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.result.PageResult;
+import com.my.petverse.common.result.Result;
 import com.my.petverse.common.result.ResultCode;
 import com.my.petverse.common.vo.promotion.ActivityItemVO;
 import com.my.petverse.common.vo.promotion.ActivityVO;
 import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import com.my.petverse.promotion.cache.SeckillStockCache;
 import com.my.petverse.promotion.constants.PromotionConstants;
+import com.my.petverse.promotion.feign.ShopProductClient;
 import com.my.petverse.promotion.mapper.ActivityMapper;
 import com.my.petverse.promotion.service.ActivityItemService;
 import com.my.petverse.promotion.service.ActivityService;
@@ -56,6 +59,9 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
 
     /** 秒杀活动库存缓存（基础设施组件，无业务依赖，不会反向依赖活动域） */
     private final SeckillStockCache seckillStockCache;
+
+    /** 商品查询：活动商品只存 id 与价格快照，名称与主图需回查商品服务 */
+    private final ShopProductClient shopProductClient;
 
     private final StringRedisTemplate redisTemplate;
 
@@ -201,7 +207,7 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         ActivityVO vo = PromotionUtils.copyBean(activity, ActivityVO.class);
         fillActivityVO(vo);
         List<ActivityItem> items = activityItemService.listByActivityId(id);
-        vo.setItems(PromotionUtils.copyList(items, ActivityItemVO.class));
+        vo.setItems(toItemVOs(items));
         return vo;
     }
 
@@ -219,8 +225,7 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         return activities.stream().map(activity -> {
             ActivityVO vo = PromotionUtils.copyBean(activity, ActivityVO.class);
             fillActivityVO(vo);
-            vo.setItems(PromotionUtils.copyList(activityItemService.listByActivityId(activity.getId()),
-                    ActivityItemVO.class));
+            vo.setItems(toItemVOs(activityItemService.listByActivityId(activity.getId())));
             return vo;
         }).collect(Collectors.toList());
     }
@@ -439,9 +444,43 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         activityItemService.saveBatch(list);
     }
 
+    /**
+     * 活动商品转 VO，并批量回填商品名与主图。
+     * <p>
+     * activity_item 只存商品 id 与价格快照，名称/图片在 shop-service 的商品表，
+     * 这里一次 Feign 批量查询后回填，避免逐条调用
+     */
+    private List<ActivityItemVO> toItemVOs(List<ActivityItem> items) {
+        List<ActivityItemVO> vos = PromotionUtils.copyList(items, ActivityItemVO.class);
+        if (vos.isEmpty()) {
+            return vos;
+        }
+        List<Long> productIds = items.stream().map(ActivityItem::getProductId).distinct().toList();
+        Map<Long, ProductSimpleInfoDTO> productMap;
+        try {
+            Result<List<ProductSimpleInfoDTO>> result = shopProductClient.listSimpleInfo(productIds);
+            if (result == null || result.getData() == null) {
+                return vos;
+            }
+            productMap = result.getData().stream()
+                    .collect(Collectors.toMap(ProductSimpleInfoDTO::getId, p -> p, (a, b) -> a));
+        } catch (Exception e) {
+            // 商品服务不可用时只缺名称与图片，不影响活动价格与库存展示
+            log.warn("回填活动商品名称失败，activityItemCount={}", vos.size(), e);
+            return vos;
+        }
+        for (ActivityItemVO vo : vos) {
+            ProductSimpleInfoDTO product = productMap.get(vo.getProductId());
+            if (product != null) {
+                vo.setProductName(product.getName());
+                vo.setProductImage(product.getImageUrl());
+            }
+        }
+        return vos;
+    }
+
     /** 填充活动 VO 的派生字段（epoch 时间戳、规则描述） */
-    private void fillActivityVO(ActivityVO vo) {
-        if (vo == null) {
+    private void fillActivityVO(ActivityVO vo) {        if (vo == null) {
             return;
         }
         if (vo.getBeginTime() != null) {
