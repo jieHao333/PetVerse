@@ -45,6 +45,15 @@ public class OrderVO implements Serializable {
     /** 订单状态名称 */
     private String statusName;
 
+    /** 订单类型：0-普通 1-活动价 2-秒杀 */
+    private Integer orderType;
+
+    /** 订单类型名称（前端据此展示「秒杀」标签） */
+    private String orderTypeName;
+
+    /** 来源活动 ID（普通订单为 null） */
+    private Long activityId;
+
     /** 取货方式：1-到店自取（预留 2-外卖配送） */
     private Integer pickupType;
 

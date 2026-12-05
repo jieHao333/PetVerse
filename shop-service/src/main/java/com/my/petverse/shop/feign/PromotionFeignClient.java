@@ -1,17 +1,24 @@
 package com.my.petverse.shop.feign;
 
+import com.my.petverse.common.dto.promotion.ActivityDiscountDTO;
+import com.my.petverse.common.dto.promotion.ActivityDiscountQueryDTO;
+import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
 import com.my.petverse.common.dto.promotion.CouponDiscountDTO;
 import com.my.petverse.common.dto.promotion.OrderCouponDTO;
+import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.result.Result;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 
 import java.util.List;
 
 /**
- * 促销服务 Feign 客户端：下单时按所选优惠券试算抵扣金额并核销，取消订单时退还优惠券
+ * 促销服务 Feign 客户端：下单时按所选优惠券试算抵扣金额并核销，取消订单时退还优惠券；
+ * 活动优惠试算与活动库存扣减/回补同样经此调用（活动库存由 promotion-service 独占写入）
  */
 @FeignClient(name = "promotion-service")
 public interface PromotionFeignClient {
@@ -27,4 +34,47 @@ public interface PromotionFeignClient {
     /** 退还指定优惠券（订单取消后调用，内部接口） */
     @PutMapping("/promotion/internal/user-coupons/refund")
     Result<Void> refundCoupon(@RequestParam("couponIds") List<Long> userCouponIds);
+
+    /** 活动优惠试算：返回各商品活动单价与满减优惠金额（内部接口） */
+    @PostMapping("/promotion/internal/activities/discount")
+    Result<ActivityDiscountDTO> queryActivityDiscount(ActivityDiscountQueryDTO query);
+
+    /** 查询活动的全部活动商品（内部接口） */
+    @GetMapping("/promotion/internal/activities/items")
+    Result<List<ActivityItem>> listActivityItems(@RequestParam("activityId") Long activityId);
+
+    /** 条件扣减活动库存（内部接口），返回 false 表示库存不足 */
+    @PutMapping("/promotion/internal/activities/items/deduct")
+    Result<Boolean> deductActivityStock(@RequestParam("activityItemId") Long activityItemId,
+                                        @RequestParam("quantity") int quantity);
+
+    /** 回补活动库存（内部接口） */
+    @PutMapping("/promotion/internal/activities/items/restore")
+    Result<Void> restoreActivityStock(@RequestParam("activityItemId") Long activityItemId,
+                                      @RequestParam("quantity") int quantity);
+
+    /** 抢占秒杀下单幂等记录（内部接口）：首次返回 true，重复投递返回 false */
+    @PostMapping("/promotion/internal/activities/order-unique")
+    Result<Boolean> tryAcquireOrderUnique(@RequestBody ActivityOrderUniqueDTO dto);
+
+    /** 查询已存在的幂等记录（内部接口），用于重复投递时取回订单 id */
+    @GetMapping("/promotion/internal/activities/order-unique")
+    Result<ActivityOrderUniqueDTO> queryOrderUnique(@RequestParam("activityId") Long activityId,
+                                                    @RequestParam("userId") Long userId,
+                                                    @RequestParam("productId") Long productId);
+
+    /** 回填幂等记录的订单 id（内部接口） */
+    @PutMapping("/promotion/internal/activities/order-unique/order-id")
+    Result<Void> fillOrderId(@RequestParam("activityId") Long activityId,
+                             @RequestParam("userId") Long userId,
+                             @RequestParam("productId") Long productId,
+                             @RequestParam("orderId") Long orderId);
+
+    /** 写入秒杀结果（内部接口），供前端轮询 */
+    @PutMapping("/promotion/internal/activities/seckill/result")
+    Result<Void> markSeckillResult(@RequestParam("token") String token,
+                                   @RequestParam("userId") Long userId,
+                                   @RequestParam("status") int status,
+                                   @RequestParam(value = "orderId", required = false) Long orderId,
+                                   @RequestParam(value = "message", required = false) String message);
 }

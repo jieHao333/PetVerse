@@ -58,6 +58,16 @@ petverse:
   merchant:
     # 商家撤销身份的冷静期天数，期间可取消撤销，到期自动清除店铺相关数据
     withdraw-cooling-days: 5
+  # 秒杀落单消费者参数（独立容器工厂，与常规业务队列隔离，避免秒杀积压拖慢其他业务）
+  seckill:
+    # 秒杀订单支付超时时长（分钟），到期未支付自动取消并回补活动库存
+    pay-timeout-minutes: 10
+    # 初始并发消费者数
+    consumer-concurrency: 8
+    # 最大并发消费者数：必须小于 HikariCP maximum-pool-size=20，否则线程会排队等待数据库连接
+    consumer-max-concurrency: 16
+    # 单消费者预取消息数
+    consumer-prefetch: 20
 
 mybatis-plus:
   mapper-locations: classpath:mapper/*.xml

@@ -9,7 +9,10 @@ import logging
 from typing import Optional
 
 import redis.asyncio as aredis
+# redis 的 TimeoutError/ConnectionError 并不继承内置同名异常，必须显式按别名捕获，否则专属提示永远走不进。
 from redis.exceptions import AuthenticationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from app.config import settings
 
@@ -54,6 +57,23 @@ async def check_connection() -> bool:
             "Redis 认证失败：Python 侧配置了 REDIS_PASSWORD，但 Redis 未启用密码或密码不一致。"
             "服务器 Redis 没有密码时请将 ai-service/.env 的 REDIS_PASSWORD 留空；"
             "已启用密码时请与 requirepass / ACL 配置保持一致。地址: %s:%s db=%s",
+            settings.REDIS_HOST, settings.REDIS_PORT, settings.REDIS_DB,
+            exc_info=True)
+        return False
+    except (TimeoutError, RedisTimeoutError):
+        # 典型场景：Windows 上 localhost 先解析成 ::1，而本地 Redis 只听 IPv4，
+        # 连 ::1 被拒要耗约 2s，正好把 socket_connect_timeout 撑满，表现为「超时」而非「拒绝」。
+        logger.error(
+            "Redis 连接超时：%s:%s db=%s。若 Redis 与本服务同机，请把 REDIS_HOST 写成 127.0.0.1 "
+            "而不是 localhost（localhost 会先走 IPv6 ::1，本地 Redis 通常只监听 IPv4）；"
+            "若 Redis 在其它机器或容器内，请确认地址可达、端口已放通、防火墙未丢包。",
+            settings.REDIS_HOST, settings.REDIS_PORT, settings.REDIS_DB,
+            exc_info=True)
+        return False
+    except (ConnectionError, ConnectionRefusedError, RedisConnectionError):
+        logger.error(
+            "Redis 连接被拒绝：%s:%s db=%s。请确认 Redis 已启动、端口正确，"
+            "且 bind 地址允许当前来源访问（bind 127.0.0.1 只接受本机连接）。",
             settings.REDIS_HOST, settings.REDIS_PORT, settings.REDIS_DB,
             exc_info=True)
         return False

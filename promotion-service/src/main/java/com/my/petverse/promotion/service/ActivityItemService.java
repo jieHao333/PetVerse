@@ -1,0 +1,37 @@
+package com.my.petverse.promotion.service;
+
+import com.baomidou.mybatisplus.extension.service.IService;
+import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
+import com.my.petverse.common.entity.promotion.ActivityItem;
+
+import java.util.List;
+
+/**
+ * 活动商品服务接口
+ */
+public interface ActivityItemService extends IService<ActivityItem> {
+
+    /** 查询指定活动的全部活动商品（按 sort 升序） */
+    List<ActivityItem> listByActivityId(Long activityId);
+
+    /** 查询商品当前生效的活动商品（可能属于多个活动，返回全部候选） */
+    List<ActivityItem> listByProductId(Long productId);
+
+    /** 条件扣减活动库存（DB 防超卖兜底），返回是否成功 */
+    boolean deductStock(Long activityItemId, int quantity);
+
+    /** 回补活动库存 */
+    void restoreStock(Long activityItemId, int quantity);
+
+    /**
+     * 抢占秒杀下单幂等记录：首次抢占返回 true，
+     * 记录已存在（重复投递/并发提交）返回 false
+     */
+    boolean tryAcquireOrderUnique(ActivityOrderUniqueDTO dto);
+
+    /** 查询已存在的幂等记录（重复投递时取回订单 id） */
+    ActivityOrderUniqueDTO queryOrderUnique(Long activityId, Long userId, Long productId);
+
+    /** 回填幂等记录的订单 id */
+    void fillOrderId(Long activityId, Long userId, Long productId, Long orderId);
+}

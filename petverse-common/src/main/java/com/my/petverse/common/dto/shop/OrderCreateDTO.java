@@ -25,4 +25,7 @@ public class OrderCreateDTO implements Serializable {
 
     /** 下单使用的用户优惠券ID（可选，不传或传空表示不使用优惠券） */
     private Long userCouponId;
+
+    /** 参与的活动ID（可选，限时折扣/满减活动；秒杀商品不走此接口） */
+    private Long activityId;
 }

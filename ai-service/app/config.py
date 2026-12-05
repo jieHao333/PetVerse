@@ -68,7 +68,9 @@ class Settings(BaseSettings):
     MOCK_CHAT: bool = False
 
     # Redis（热缓存 + 并发计数，AI 模块统一用 db=1）
-    REDIS_HOST: str = "localhost"
+    # 默认用 127.0.0.1 而非 localhost：后者在 Windows 上先解析成 ::1，本地 Redis 只监听 IPv4
+    # 时会白白耗掉约 2s 再被拒，正好撞上客户端的 2s 连接超时，表现为「连接失败」。
+    REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: str = ""
     REDIS_DB: int = 1

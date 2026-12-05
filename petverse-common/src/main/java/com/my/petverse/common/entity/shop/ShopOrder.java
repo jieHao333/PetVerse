@@ -41,6 +41,15 @@ public class ShopOrder extends BaseEntity {
     /** 订单状态：0-待支付 1-待取货 2-已完成 3-已取消 */
     private Integer status;
 
+    /** 订单类型：0-普通 1-活动价 2-秒杀 */
+    private Integer orderType;
+
+    /** 来源活动 ID（普通订单为 null） */
+    private Long activityId;
+
+    /** 活动商品 ID（秒杀订单回补活动库存时使用，普通订单为 null） */
+    private Long activityItemId;
+
     /** 取货方式：1-到店自取（预留 2-外卖配送） */
     private Integer pickupType;
 

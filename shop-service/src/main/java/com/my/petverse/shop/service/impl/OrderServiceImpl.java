@@ -4,23 +4,29 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.my.petverse.common.dto.promotion.ActivityDiscountDTO;
+import com.my.petverse.common.dto.promotion.ActivityDiscountQueryDTO;
+import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
 import com.my.petverse.common.dto.promotion.CouponDiscountDTO;
 import com.my.petverse.common.dto.promotion.OrderCouponDTO;
 import com.my.petverse.common.dto.promotion.OrderProductDTO;
 import com.my.petverse.common.dto.shop.OrderBuyNowDTO;
 import com.my.petverse.common.dto.shop.OrderCreateDTO;
 import com.my.petverse.common.dto.shop.OrderPageQueryDTO;
+import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.entity.shop.CartItem;
 import com.my.petverse.common.entity.shop.Merchant;
 import com.my.petverse.common.entity.shop.Product;
 import com.my.petverse.common.entity.shop.ShopOrder;
 import com.my.petverse.common.entity.shop.ShopOrderItem;
 import com.my.petverse.common.enums.OrderStatus;
+import com.my.petverse.common.enums.OrderType;
 import com.my.petverse.common.enums.PickupType;
 import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.mq.MqEventPublisher;
 import com.my.petverse.common.mq.MqTopics;
 import com.my.petverse.common.mq.message.OrderTimeoutMessage;
+import com.my.petverse.common.mq.message.SeckillReleaseMessage;
 import com.my.petverse.common.result.PageResult;
 import com.my.petverse.common.result.Result;
 import com.my.petverse.common.result.ResultCode;
@@ -49,6 +55,7 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -85,6 +92,10 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
     @Value("${petverse.order.pay-timeout-minutes:10}")
     private int payTimeoutMinutes;
 
+    /** 秒杀订单支付超时时长（分钟），默认 10 分钟；到期未支付自动取消并回补活动库存 */
+    @Value("${petverse.seckill.pay-timeout-minutes:10}")
+    private int seckillPayTimeoutMinutes;
+
     /** 延迟消息档位 → 分钟数映射（档位 5~18 为固定档位，与 RabbitMQ 延迟队列的 TTL 一一对应） */
     private static final int[][] DELAY_LEVEL_MINUTES = {
             {5, 1}, {6, 2}, {7, 3}, {8, 4}, {9, 5}, {10, 6}, {11, 7},
@@ -97,8 +108,24 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
      * 前端倒计时与实际自动取消均以档位真实分钟数为准，保证两者一致
      */
     private int[] resolvePayTimeoutDelay() {
+        return resolveDelayFor(payTimeoutMinutes);
+    }
+
+    /** 秒杀订单支付超时：独立配置（默认 10 分钟），加速库存周转 */
+    private int[] resolveSeckillPayTimeoutDelay() {
+        return resolveDelayFor(seckillPayTimeoutMinutes);
+    }
+
+    /** 按订单类型取支付超时档位：秒杀订单用秒杀配置，常规订单用常规配置 */
+    private int[] resolvePayTimeoutDelay(ShopOrder order) {
+        return order != null && Objects.equals(order.getOrderType(), OrderType.SECKILL.getValue())
+                ? resolveSeckillPayTimeoutDelay() : resolvePayTimeoutDelay();
+    }
+
+    /** 按分钟数取最近的延迟档位（分钟数 ≥ 配置值的第一个档位） */
+    private int[] resolveDelayFor(int minutes) {
         for (int[] item : DELAY_LEVEL_MINUTES) {
-            if (item[1] >= payTimeoutMinutes) {
+            if (item[1] >= minutes) {
                 return item;
             }
         }
@@ -148,7 +175,8 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         for (CartItem item : cartItems) {
             buyItems.add(new long[]{item.getProductId(), item.getQuantity()});
         }
-        OrderVO vo = buildOrder(userId, merchant, products, buyItems, dto.getRemark(), dto.getUserCouponId());
+        OrderVO vo = buildOrder(userId, merchant, products, buyItems, dto.getRemark(), dto.getUserCouponId(),
+                dto.getActivityId());
         // 已结算条目移出购物车（物理删除，释放 (user_id, product_id) 唯一索引）
         cartItemMapper.physicalDeleteBatch(userId, cartItemIds);
         return vo;
@@ -166,7 +194,8 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         Merchant merchant = requireSellableMerchant(product.getMerchantId());
         // 直接购买不经过购物车，单商品成单
         return buildOrder(userId, merchant, Map.of(product.getId(), product),
-                List.of(new long[]{product.getId(), dto.getQuantity()}), dto.getRemark(), dto.getUserCouponId());
+                List.of(new long[]{product.getId(), dto.getQuantity()}), dto.getRemark(), dto.getUserCouponId(),
+                dto.getActivityId());
     }
 
     /** 校验店铺当前可售并返回店铺实体，封禁/打烊/撤销冷静期统一在此拦截 */
@@ -189,20 +218,32 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
 
     /**
      * 统一下单流程（购物车结算与直接购买共用）：
-     * 合并购买行并按商品ID升序扣减库存 → 优惠券试算抵扣 → 生成待支付订单与商品快照明细 →
-     * 核销优惠券 → 事务提交后发送支付超时延迟消息
+     * 合并购买行并按商品ID升序扣减库存 → 活动优惠试算（活动价/满减）→ 优惠券试算抵扣 →
+     * 生成待支付订单与商品快照明细 → 核销优惠券 → 事务提交后发送支付超时延迟消息
      *
      * @param buyItems     购买清单，每项为 {商品ID, 数量}，同一商品的多行会先合并
      * @param userCouponId 下单使用的用户优惠券ID，null 表示不使用优惠券
+     * @param activityId   参与的活动ID，null 表示普通订单
      */
     private OrderVO buildOrder(Long userId, Merchant merchant, Map<Long, Product> products,
-                               List<long[]> buyItems, String remark, Long userCouponId) {
+                               List<long[]> buyItems, String remark, Long userCouponId, Long activityId) {
         // 合并同一商品的购买行并用有序表按商品ID升序迭代：并发下单时各事务以相同顺序持有行锁，避免互相等待
         Map<Long, Integer> mergedItems = new TreeMap<>();
         for (long[] buyItem : buyItems) {
             mergedItems.merge(buyItem[0], (int) buyItem[1], Integer::sum);
         }
-        // 原子扣减库存（stock >= quantity 才更新），并发下防止超卖
+        // 活动优惠试算：活动价映射 + 满减优惠金额（无活动时返回 null）
+        ActivityDiscountDTO activityDiscount = activityId == null
+                ? null : queryActivityDiscount(activityId, products, mergedItems);
+        // 各商品成交单价：参与活动取活动价，否则取商品售价
+        Map<Long, BigDecimal> unitPriceMap = new HashMap<>();
+        for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
+            Product product = products.get(entry.getKey());
+            BigDecimal activityPrice = activityDiscount == null
+                    ? null : activityDiscount.getActivityPriceMap().get(entry.getKey());
+            unitPriceMap.put(entry.getKey(), activityPrice != null ? activityPrice : product.getPrice());
+        }
+        // 原子扣减商品库存（stock >= quantity 才更新），并发下防止超卖
         for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
             Product product = products.get(entry.getKey());
             int quantity = entry.getValue();
@@ -215,6 +256,10 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
                         "商品「" + product.getName() + "」库存不足，请调整数量");
             }
         }
+        // 活动库存由 promotion-service 独占写入，条件扣减防超卖（DB 兜底）
+        if (activityDiscount != null) {
+            deductActivityStockQuietly(activityId, mergedItems);
+        }
         // 生成待支付订单与商品快照明细
         ShopOrder order = new ShopOrder();
         order.setOrderNo(generateOrderNo());
@@ -222,15 +267,37 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         order.setMerchantId(merchant.getId());
         order.setStatus(OrderStatus.PENDING_PAYMENT.getCode());
         order.setPickupType(PickupType.SELF_PICKUP.getCode());
+        order.setOrderType(activityDiscount == null
+                ? OrderType.NORMAL.getValue() : OrderType.ACTIVITY.getValue());
+        order.setActivityId(activityId);
         order.setRemark(remark);
         BigDecimal totalAmount = BigDecimal.ZERO;
         for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
-            Product product = products.get(entry.getKey());
-            totalAmount = totalAmount.add(product.getPrice().multiply(BigDecimal.valueOf(entry.getValue())));
+            BigDecimal unitPrice = unitPriceMap.get(entry.getKey());
+            totalAmount = totalAmount.add(unitPrice.multiply(BigDecimal.valueOf(entry.getValue())));
         }
-        // 优惠券试算抵扣：先调 promotion-service 计算所选券在当前商品组合下的优惠金额（不可用则拒绝下单）
-        BigDecimal discountAmount = userCouponId == null ? BigDecimal.ZERO
-                : queryCouponDiscount(userId, userCouponId, products, mergedItems, totalAmount);
+        // 优惠叠加规则：活动不可叠加券时取更优者；可叠加时券按活动价后金额计算
+        BigDecimal activityDiscountAmount = activityDiscount == null || activityDiscount.getDiscountAmount() == null
+                ? BigDecimal.ZERO : BigDecimal.valueOf(activityDiscount.getDiscountAmount(), 2);
+        BigDecimal couponDiscount = BigDecimal.ZERO;
+        if (userCouponId != null) {
+            boolean canJoin = activityDiscount != null && Boolean.TRUE.equals(activityDiscount.getJoinCoupon());
+            if (activityDiscount == null || canJoin) {
+                couponDiscount = queryCouponDiscount(userId, userCouponId, products, mergedItems, unitPriceMap,
+                        totalAmount);
+            } else {
+                // 互斥：比较两者优惠金额，取更优者
+                BigDecimal candidate = queryCouponDiscount(userId, userCouponId, products, mergedItems,
+                        unitPriceMap, totalAmount);
+                if (candidate.compareTo(activityDiscountAmount) > 0) {
+                    couponDiscount = candidate;
+                    activityDiscountAmount = BigDecimal.ZERO;
+                } else {
+                    userCouponId = null;
+                }
+            }
+        }
+        BigDecimal discountAmount = activityDiscountAmount.add(couponDiscount);
         order.setTotalAmount(totalAmount);
         order.setDiscountAmount(discountAmount);
         order.setPayAmount(totalAmount.subtract(discountAmount));
@@ -238,14 +305,15 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         save(order);
         for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
             Product product = products.get(entry.getKey());
+            BigDecimal unitPrice = unitPriceMap.get(entry.getKey());
             ShopOrderItem orderItem = new ShopOrderItem();
             orderItem.setOrderId(order.getId());
             orderItem.setProductId(product.getId());
             orderItem.setProductName(product.getName());
             orderItem.setProductImage(product.getImageUrl());
-            orderItem.setPrice(product.getPrice());
+            orderItem.setPrice(unitPrice);
             orderItem.setQuantity(entry.getValue());
-            orderItem.setAmount(product.getPrice().multiply(BigDecimal.valueOf(entry.getValue())));
+            orderItem.setAmount(unitPrice.multiply(BigDecimal.valueOf(entry.getValue())));
             orderItemMapper.insert(orderItem);
         }
         // 核销优惠券：放在订单与明细落库之后，核销失败抛异常使本地事务回滚，
@@ -266,19 +334,101 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
     }
 
     /**
-     * 调用 promotion-service 试算所选优惠券在当前商品组合下的抵扣金额：
-     * 组装商品 id/分类/价格（分）交给优惠方案计算服务校验门槛与计算明细，
-     * 券不可用（无方案或优惠金额非正数）时拒绝下单
+     * 活动优惠试算：向 promotion-service 查询各商品活动单价与满减优惠金额
+     *
+     * @return 活动优惠信息，活动服务不可用或活动不可用时抛业务异常拒绝下单
      */
-    private BigDecimal queryCouponDiscount(Long userId, Long userCouponId, Map<Long, Product> products,
-                                           Map<Long, Integer> mergedItems, BigDecimal totalAmount) {
+    private ActivityDiscountDTO queryActivityDiscount(Long activityId, Map<Long, Product> products,
+                                                      Map<Long, Integer> mergedItems) {
         List<OrderProductDTO> orderProducts = mergedItems.entrySet().stream()
                 .map(entry -> {
                     Product product = products.get(entry.getKey());
                     return new OrderProductDTO()
                             .setId(product.getId())
                             .setCategoryId(product.getCategory() == null ? null : product.getCategory().longValue())
-                            .setPrice(product.getPrice().multiply(BigDecimal.valueOf(mergedItems.get(product.getId())))
+                            .setPrice(product.getPrice().multiply(BigDecimal.valueOf(entry.getValue()))
+                                    .multiply(CENT_RATE).intValue());
+                })
+                .collect(Collectors.toList());
+        ActivityDiscountQueryDTO query = new ActivityDiscountQueryDTO()
+                .setActivityId(activityId)
+                .setProductList(orderProducts);
+        ActivityDiscountDTO discount;
+        try {
+            Result<ActivityDiscountDTO> result = promotionFeignClient.queryActivityDiscount(query);
+            discount = result == null ? null : result.getData();
+        } catch (Exception e) {
+            log.error("活动优惠试算失败，activityId={}", activityId, e);
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动服务不可用，请稍后重试");
+        }
+        if (discount == null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动不可用，请刷新后重试");
+        }
+        return discount;
+    }
+
+    /**
+     * 扣减活动库存：活动库存由 promotion-service 独占写入（守住每服务独立库约定），
+     * 这里通过内部接口条件扣减；失败时抛异常使本地事务回滚
+     */
+    private void deductActivityStockQuietly(Long activityId, Map<Long, Integer> mergedItems) {
+        List<ActivityItem> items = queryActivityItems(activityId, mergedItems.keySet());
+        if (items.isEmpty()) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "所选商品不在活动范围内，请重新选择");
+        }
+        // 按商品ID升序扣减，与其他事务保持同一加锁顺序
+        Map<Long, ActivityItem> itemMap = items.stream()
+                .collect(Collectors.toMap(ActivityItem::getProductId, i -> i, (a, b) -> a));
+        for (Map.Entry<Long, Integer> entry : new TreeMap<>(mergedItems).entrySet()) {
+            ActivityItem item = itemMap.get(entry.getKey());
+            if (item == null) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "所选商品不在活动范围内，请重新选择");
+            }
+            Result<Boolean> result;
+            try {
+                result = promotionFeignClient.deductActivityStock(item.getId(), entry.getValue());
+            } catch (Exception e) {
+                log.error("活动库存扣减失败，activityItemId={}", item.getId(), e);
+                throw new BusinessException(ResultCode.BAD_REQUEST, "活动服务不可用，请稍后重试");
+            }
+            if (result == null || !Boolean.TRUE.equals(result.getData())) {
+                throw new BusinessException(ResultCode.SOLD_OUT, "活动商品库存不足，请调整数量");
+            }
+        }
+    }
+
+    /** 查询活动商品列表（内部接口） */
+    private List<ActivityItem> queryActivityItems(Long activityId, Set<Long> productIds) {
+        try {
+            Result<List<ActivityItem>> result = promotionFeignClient.listActivityItems(activityId);
+            if (result == null || result.getData() == null) {
+                return List.of();
+            }
+            return result.getData().stream()
+                    .filter(i -> productIds.contains(i.getProductId()))
+                    .collect(Collectors.toList());
+        } catch (Exception e) {
+            log.error("查询活动商品失败，activityId={}", activityId, e);
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动服务不可用，请稍后重试");
+        }
+    }
+
+    /**
+     * 调用 promotion-service 试算所选优惠券在当前商品组合下的抵扣金额：
+     * 组装商品 id/分类/小计（分）交给优惠方案计算服务校验门槛与计算明细，
+     * 券不可用（无方案或优惠金额非正数）时拒绝下单
+     */
+    private BigDecimal queryCouponDiscount(Long userId, Long userCouponId, Map<Long, Product> products,
+                                           Map<Long, Integer> mergedItems, Map<Long, BigDecimal> unitPriceMap,
+                                           BigDecimal totalAmount) {
+        List<OrderProductDTO> orderProducts = mergedItems.entrySet().stream()
+                .map(entry -> {
+                    Product product = products.get(entry.getKey());
+                    BigDecimal unitPrice = unitPriceMap.get(entry.getKey());
+                    return new OrderProductDTO()
+                            .setId(product.getId())
+                            .setCategoryId(product.getCategory() == null ? null : product.getCategory().longValue())
+                            .setPrice(unitPrice.multiply(BigDecimal.valueOf(mergedItems.get(product.getId())))
                                     .multiply(CENT_RATE).intValue());
                 })
                 .collect(Collectors.toList());
@@ -390,22 +540,93 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         // 按商品ID升序回补，与下单扣减保持同一加锁顺序
         List<ShopOrderItem> items = listOrderItems(order.getId());
         items.sort(Comparator.comparing(ShopOrderItem::getProductId));
+        boolean seckillOrder = Objects.equals(order.getOrderType(), OrderType.SECKILL.getValue());
         for (ShopOrderItem item : items) {
-            productMapper.update(null, new LambdaUpdateWrapper<Product>()
-                    .eq(Product::getId, item.getProductId())
-                    .setSql("stock = stock + {0}", item.getQuantity()));
+            // 秒杀订单的活动库存由 promotion-service 持有并已通过 release 消息回补，不回补商品库存
+            if (!seckillOrder) {
+                productMapper.update(null, new LambdaUpdateWrapper<Product>()
+                        .eq(Product::getId, item.getProductId())
+                        .setSql("stock = stock + {0}", item.getQuantity()));
+            }
         }
+        // 回补活动库存（常规活动）与秒杀 Redis 预扣
+        restoreActivityStockQuietly(order, items);
         // 退还下单时使用的优惠券（仅条件更新抢占成功的一方执行，不会重复退还）
         refundCouponQuietly(order);
         return true;
     }
 
-    /** 判断待支付订单是否已超过支付截止时间（下单时间 + 支付超时时长） */
+    /**
+     * 回补活动库存：
+     * 常规活动（限时折扣/满减）与秒杀订单都通过内部接口回补 activity_item.stock；
+     * 秒杀订单额外发 seckill-release 消息，由 promotion-service 归还 Redis 预扣库存与限购计数
+     * （回补幂等由 release Lua 脚本按 token 的 SETNX 标记保证）。
+     * 失败仅记日志，不阻断取消流程，交由对账任务发现偏差后人工校准
+     */
+    private void restoreActivityStockQuietly(ShopOrder order, List<ShopOrderItem> items) {
+        if (order.getActivityId() == null || items.isEmpty()) {
+            return;
+        }
+        boolean seckillOrder = Objects.equals(order.getOrderType(), OrderType.SECKILL.getValue());
+        // 按明细查询活动商品，逐一对应回补（多商品活动需逐个回补，不能只存一个 activityItemId）
+        Set<Long> productIds = items.stream().map(ShopOrderItem::getProductId).collect(Collectors.toSet());
+        List<ActivityItem> activityItems;
+        try {
+            activityItems = queryActivityItems(order.getActivityId(), productIds);
+        } catch (Exception e) {
+            log.error("查询活动商品失败，跳过活动库存回补，orderId={}", order.getId(), e);
+            return;
+        }
+        Map<Long, ActivityItem> itemMap = activityItems.stream()
+                .collect(Collectors.toMap(ActivityItem::getProductId, i -> i, (a, b) -> a));
+        for (ShopOrderItem item : items) {
+            ActivityItem activityItem = itemMap.get(item.getProductId());
+            if (activityItem == null) {
+                log.error("未找到活动商品，跳过活动库存回补，orderId={}, productId={}",
+                        order.getId(), item.getProductId());
+                continue;
+            }
+            // 1.回补 DB 活动库存（常规活动与秒杀订单都需要）
+            try {
+                promotionFeignClient.restoreActivityStock(activityItem.getId(), item.getQuantity());
+            } catch (Exception e) {
+                log.error("回补活动库存失败，orderId={}, activityItemId={}",
+                        order.getId(), activityItem.getId(), e);
+            }
+            // 2.秒杀订单额外归还 Redis 预扣库存与限购计数
+            if (seckillOrder) {
+                String token = querySeckillTokenQuietly(order, item.getProductId());
+                if (token == null) {
+                    log.error("秒杀订单缺少幂等令牌，跳过 Redis 回补，orderId={}", order.getId());
+                    continue;
+                }
+                SeckillReleaseMessage release = new SeckillReleaseMessage(token, order.getUserId(),
+                        order.getActivityId(), item.getProductId(), item.getQuantity(), order.getId(),
+                        SeckillReleaseMessage.REASON_TIMEOUT);
+                mqEventPublisher.publish(MqTopics.SECKILL_RELEASE, MqTopics.TAG_SECKILL_RELEASE,
+                        release, "seckill-release:" + token);
+            }
+        }
+    }
+
+    /** 查询秒杀订单的幂等令牌（Redis 回补幂等依赖该 token），失败返回 null */
+    private String querySeckillTokenQuietly(ShopOrder order, Long productId) {
+        try {
+            Result<ActivityOrderUniqueDTO> result = promotionFeignClient.queryOrderUnique(
+                    order.getActivityId(), order.getUserId(), productId);
+            return result == null || result.getData() == null ? null : result.getData().getToken();
+        } catch (Exception e) {
+            log.error("查询秒杀幂等令牌失败，orderId={}", order.getId(), e);
+            return null;
+        }
+    }
+
+    /** 判断待支付订单是否已超过支付截止时间（下单时间 + 支付超时时长，按订单类型取配置） */
     private boolean isPayExpired(ShopOrder order) {
         if (order.getCreateTime() == null) {
             return false;
         }
-        LocalDateTime deadline = order.getCreateTime().plusMinutes(resolvePayTimeoutDelay()[1]);
+        LocalDateTime deadline = order.getCreateTime().plusMinutes(resolvePayTimeoutDelay(order)[1]);
         return !LocalDateTime.now().isBefore(deadline);
     }
 
@@ -523,6 +744,8 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         vo.setShopName(shopName);
         OrderStatus status = OrderStatus.of(order.getStatus());
         vo.setStatusName(status == null ? null : status.getDesc());
+        OrderType orderType = OrderType.of(order.getOrderType());
+        vo.setOrderTypeName(orderType == null ? null : orderType.getDesc());
         PickupType pickupType = PickupType.of(order.getPickupType());
         vo.setPickupTypeName(pickupType == null ? null : pickupType.getDesc());
         // 待支付订单：已超时的当场惰性取消（回补库存）并按已取消返回，保证任何查询出口展示的状态与实际一致；
@@ -542,7 +765,7 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
                     }
                 }
             } else {
-                vo.setPayDeadline(order.getCreateTime().plusMinutes(resolvePayTimeoutDelay()[1]));
+                vo.setPayDeadline(order.getCreateTime().plusMinutes(resolvePayTimeoutDelay(order)[1]));
             }
         }
         vo.setItems(items);

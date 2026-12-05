@@ -38,6 +38,12 @@ public class RateLimitGlobalFilter implements GlobalFilter, Ordered {
     /** 走独立限流桶的路径前缀（SSE 流式对话） */
     private static final String AI_PATH_PREFIX = "/api/ai/";
 
+    /** 走独立限流桶的路径前缀（秒杀下单，独立桶避免与常规接口互相挤占） */
+    private static final String SECKILL_PATH_PREFIX = "/api/promotion/seckill/";
+
+    /** 走独立限流桶的路径前缀（秒杀下单的兼容路径，前端统一写在 /shop 下） */
+    private static final String SECKILL_COMPAT_PATH_PREFIX = "/api/shop/seckill/";
+
     /** 桶数量上限，超过后触发空闲桶清理 */
     private static final int MAX_BUCKETS = 100_000;
 
@@ -72,6 +78,14 @@ public class RateLimitGlobalFilter implements GlobalFilter, Ordered {
     @Value("${petverse.gateway.rate-limit.ai-refill-per-second:2}")
     private int aiRefillPerSecond;
 
+    /** 秒杀接口令牌桶容量（突发上限） */
+    @Value("${petverse.gateway.rate-limit.seckill-capacity:300}")
+    private int seckillCapacity;
+
+    /** 秒杀接口每秒补充令牌数 */
+    @Value("${petverse.gateway.rate-limit.seckill-refill-per-second:50}")
+    private int seckillRefillPerSecond;
+
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         if (!enabled) {
@@ -80,12 +94,14 @@ public class RateLimitGlobalFilter implements GlobalFilter, Ordered {
         try {
             String path = exchange.getRequest().getURI().getPath();
             boolean aiScope = path.startsWith(AI_PATH_PREFIX);
-            String scope = aiScope ? "ai" : "api";
+            boolean seckillScope = path.startsWith(SECKILL_PATH_PREFIX)
+                    || path.startsWith(SECKILL_COMPAT_PATH_PREFIX);
+            String scope = aiScope ? "ai" : (seckillScope ? "seckill" : "api");
             String identity = resolveIdentity(exchange);
             String bucketKey = scope + ":" + identity;
             TokenBucket bucket = buckets.computeIfAbsent(bucketKey, key -> new TokenBucket(
-                    aiScope ? aiCapacity : capacity,
-                    aiScope ? aiRefillPerSecond : refillPerSecond));
+                    aiScope ? aiCapacity : (seckillScope ? seckillCapacity : capacity),
+                    aiScope ? aiRefillPerSecond : (seckillScope ? seckillRefillPerSecond : refillPerSecond)));
             long now = System.nanoTime();
             cleanupIfNeeded(now);
             if (!bucket.tryAcquire(now)) {

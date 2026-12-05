@@ -47,6 +47,12 @@ public final class MqQueues {
     /** 数据中台采集，消费 data-event-topic 的 behavior，并复用各业务 Exchange 的事件落地 ODS */
     public static final String DATA_EVENT = "data-event-consumer";
 
+    /** 秒杀异步落单，消费 seckill-order-topic 的 create（独立容器工厂，避免积压拖慢常规业务） */
+    public static final String SECKILL_ORDER = "seckill-order-consumer";
+
+    /** 秒杀库存回补，消费 seckill-release-topic 的 release */
+    public static final String SECKILL_RELEASE = "seckill-release-consumer";
+
     // ---------- 死信（重试耗尽后的兜底，对应原 RocketMQ 的 %DLQ%<consumerGroup>） ----------
 
     /** 死信交换机：fanout，所有重试耗尽的消息统一转入，避免消息静默丢失 */

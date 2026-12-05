@@ -69,4 +69,16 @@ public final class MqTopics {
 
     /** 行为埋点：曝光/点击/搜索/AI反馈/页面浏览，消费方为 data-service */
     public static final String TAG_DATA_BEHAVIOR = "behavior";
+
+    /** 秒杀落单 Exchange（promotion-service 预扣成功后发布 → shop-service 异步落单） */
+    public static final String SECKILL_ORDER = "seckill-order-topic";
+
+    /** 秒杀落单：消费方为 shop-service，条件扣减活动库存并创建订单 */
+    public static final String TAG_SECKILL_CREATE = "create";
+
+    /** 秒杀库存回补 Exchange（shop-service 落单失败/超时关单/用户取消 → promotion-service 回补 Redis） */
+    public static final String SECKILL_RELEASE = "seckill-release-topic";
+
+    /** 库存回补：消费方为 promotion-service，归还 Redis 预扣库存与限购计数 */
+    public static final String TAG_SECKILL_RELEASE = "release";
 }

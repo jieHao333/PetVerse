@@ -114,6 +114,9 @@ CREATE TABLE IF NOT EXISTS shop_order
     pay_amount   DECIMAL(10, 2) NOT NULL DEFAULT 0.00 COMMENT '应付金额(元)，等于 total_amount - discount_amount',
     user_coupon_id BIGINT       DEFAULT NULL COMMENT '下单使用的用户优惠券ID（未用券为NULL，取消时据此退券）',
     status       TINYINT        DEFAULT 0 COMMENT '订单状态 0-待支付 1-待取货 2-已完成 3-已取消',
+    order_type   TINYINT        NOT NULL DEFAULT 0 COMMENT '订单类型 0-普通 1-活动价 2-秒杀',
+    activity_id  BIGINT         DEFAULT NULL COMMENT '来源活动ID（普通订单为NULL）',
+    activity_item_id BIGINT     DEFAULT NULL COMMENT '活动商品ID（秒杀订单回补活动库存时使用，普通订单为NULL）',
     pickup_type  TINYINT        DEFAULT 1 COMMENT '取货方式 1-到店自取（预留 2-外卖配送）',
     pickup_code  VARCHAR(10)    DEFAULT NULL COMMENT '取货码（支付后生成，到店核销凭证）',
     remark       VARCHAR(200)   DEFAULT NULL COMMENT '买家备注',
@@ -126,7 +129,8 @@ CREATE TABLE IF NOT EXISTS shop_order
     PRIMARY KEY (id),
     UNIQUE KEY uk_order_no (order_no),
     KEY idx_user_id (user_id),
-    KEY idx_merchant_id (merchant_id)
+    KEY idx_merchant_id (merchant_id),
+    KEY idx_activity_user (activity_id, user_id)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='订单';
 
@@ -136,6 +140,13 @@ CREATE TABLE IF NOT EXISTS shop_order
 --     ADD COLUMN pay_amount DECIMAL(10, 2) NOT NULL DEFAULT 0.00 COMMENT '应付金额(元)，等于 total_amount - discount_amount' AFTER discount_amount,
 --     ADD COLUMN user_coupon_id BIGINT DEFAULT NULL COMMENT '下单使用的用户优惠券ID（未用券为NULL，取消时据此退券）' AFTER pay_amount;
 -- UPDATE shop_order SET pay_amount = total_amount WHERE pay_amount IS NULL OR pay_amount = 0;
+
+-- 存量库升级（接入营销活动与秒杀后，订单需记录来源活动）：
+-- ALTER TABLE shop_order
+--     ADD COLUMN order_type TINYINT NOT NULL DEFAULT 0 COMMENT '订单类型 0-普通 1-活动价 2-秒杀' AFTER status,
+--     ADD COLUMN activity_id BIGINT DEFAULT NULL COMMENT '来源活动ID（普通订单为NULL）' AFTER order_type,
+--     ADD COLUMN activity_item_id BIGINT DEFAULT NULL COMMENT '活动商品ID（秒杀订单回补活动库存时使用，普通订单为NULL）' AFTER activity_id,
+--     ADD KEY idx_activity_user (activity_id, user_id);
 
 -- 商品评价（仅已完成订单的买家可评价，同一用户对同一商品仅能评价一次；支持图片/视频晒单）
 CREATE TABLE IF NOT EXISTS product_review

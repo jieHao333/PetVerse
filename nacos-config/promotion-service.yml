@@ -47,6 +47,14 @@ spring:
 petverse:
   mq:
     enabled: ${MQ_ENABLED:true}
+  # 秒杀链路参数
+  seckill:
+    # 单用户单活动商品每秒允许的请求数（接口防刷，超限返回 429）
+    rate-limit-per-second: 2
+    # 连续失败达到该阈值后打开熔断，快速失败保护下游
+    circuit-breaker-threshold: 10
+    # 熔断持续时长（毫秒）
+    circuit-breaker-open-ms: 30000
 
 mybatis-plus:
   mapper-locations: classpath:mapper/*.xml

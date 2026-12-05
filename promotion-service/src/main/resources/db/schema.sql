@@ -98,6 +98,78 @@ CREATE TABLE IF NOT EXISTS exchange_code
   DEFAULT CHARSET = utf8mb4 COMMENT ='兑换码';
 
 -- =============================================================
+-- 营销活动（限时折扣 / 满减 / 秒杀三类共用）
+-- 新建独立表而非扩展 promotion：promotion 表 type 语义为 1-优惠券 2-分销，
+-- 且单体版没有该表，扩展会带来语义冲突与两套迁移
+-- =============================================================
+CREATE TABLE IF NOT EXISTS activity
+(
+    id              BIGINT        NOT NULL COMMENT '主键(雪花ID)',
+    `name`          VARCHAR(50)   NOT NULL COMMENT '活动名称',
+    type            TINYINT       NOT NULL COMMENT '活动类型 1-限时折扣 2-满减 3-秒杀',
+    status          TINYINT       NOT NULL DEFAULT 0 COMMENT '状态 0-草稿 1-已发布 2-进行中 3-已结束 4-已下线',
+    rule_json       VARCHAR(1000) DEFAULT NULL COMMENT '活动规则(type=2满减阶梯)，如 {"tiers":[{"threshold":20000,"discount":3000}]}，金额单位分',
+    begin_time      DATETIME      NOT NULL COMMENT '活动开始时间',
+    end_time        DATETIME      NOT NULL COMMENT '活动结束时间',
+    preheat_seconds INT           NOT NULL DEFAULT 300 COMMENT '提前预热秒数(秒杀用)，默认5分钟',
+    join_coupon     TINYINT       NOT NULL DEFAULT 0 COMMENT '是否可叠加优惠券 0-否 1-是',
+    limit_per_user  INT           NOT NULL DEFAULT 1 COMMENT '活动级每人每商品限购兜底值',
+    hot             TINYINT       DEFAULT 0 COMMENT '是否热门 0-否 1-是',
+    banner_url      VARCHAR(255)  DEFAULT NULL COMMENT '活动横幅图(OSS地址)',
+    description     VARCHAR(500)  DEFAULT NULL COMMENT '活动说明',
+    create_time     DATETIME      DEFAULT NULL COMMENT '创建时间',
+    update_time     DATETIME      DEFAULT NULL COMMENT '更新时间',
+    deleted         TINYINT       DEFAULT 0 COMMENT '逻辑删除 0-否 1-是',
+    PRIMARY KEY (id),
+    KEY idx_status_time (status, begin_time, end_time),
+    KEY idx_type_status (type, status)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='营销活动';
+
+-- 活动商品（活动库存独立于 product.stock，秒杀库存泄漏不影响常规售卖）
+CREATE TABLE IF NOT EXISTS activity_item
+(
+    id             BIGINT         NOT NULL COMMENT '主键(雪花ID)',
+    activity_id    BIGINT         NOT NULL COMMENT '活动ID',
+    product_id     BIGINT         NOT NULL COMMENT '商品ID',
+    merchant_id    BIGINT         NOT NULL COMMENT '商家ID(冗余，避免跨库查询)',
+    activity_price DECIMAL(10, 2) NOT NULL COMMENT '活动价(元)',
+    origin_price   DECIMAL(10, 2) NOT NULL COMMENT '原价快照(元)，用于展示划线价',
+    stock          INT            NOT NULL DEFAULT 0 COMMENT '活动库存',
+    sold_num       INT            NOT NULL DEFAULT 0 COMMENT '已售数量(DB防超卖兜底依据)',
+    limit_per_user INT            NOT NULL DEFAULT 1 COMMENT '每人限购',
+    sort           INT            DEFAULT 0 COMMENT '活动页排序，越小越靠前',
+    create_time    DATETIME       DEFAULT NULL COMMENT '创建时间',
+    update_time    DATETIME       DEFAULT NULL COMMENT '更新时间',
+    deleted        TINYINT        DEFAULT 0 COMMENT '逻辑删除 0-否 1-是',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_activity_product (activity_id, product_id),
+    KEY idx_product (product_id),
+    KEY idx_activity_sort (activity_id, sort)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='活动商品';
+
+-- 活动下单幂等记录（DB 层保证同一用户同一活动商品只有一笔有效订单）
+-- 唯一索引意味着本期秒杀每人每商品限购 1 件；多件需改为累计表 + 行锁累加校验
+CREATE TABLE IF NOT EXISTS activity_order_unique
+(
+    id          BIGINT      NOT NULL COMMENT '主键(雪花ID)',
+    activity_id BIGINT      NOT NULL COMMENT '活动ID',
+    user_id     BIGINT      NOT NULL COMMENT '用户ID',
+    product_id  BIGINT      NOT NULL COMMENT '商品ID',
+    order_id    BIGINT      DEFAULT NULL COMMENT '落单成功后回填的订单ID',
+    quantity    INT         NOT NULL DEFAULT 1 COMMENT '购买数量',
+    token       VARCHAR(64) DEFAULT NULL COMMENT '秒杀令牌(与Redis结果key对应，用于幂等回补)',
+    create_time DATETIME    DEFAULT NULL COMMENT '创建时间',
+    update_time DATETIME    DEFAULT NULL COMMENT '更新时间',
+    deleted     TINYINT     DEFAULT 0 COMMENT '逻辑删除 0-否 1-是',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_act_user_product (activity_id, user_id, product_id),
+    KEY idx_token (token)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='活动下单幂等记录';
+
+-- =============================================================
 -- Seata AT 模式回滚日志表
 -- 本服务不发起全局事务，但作为 RM 参与 shop-service 的下单全局事务：
 -- user_coupon 的核销写入会在这里留镜像，主事务回滚时据此把券恢复为未使用。

@@ -114,7 +114,7 @@ python -m unittest discover -s tests -v
 | `PG_HOST` / `PG_PORT` / `PG_USER` / `PG_PASSWORD` / `PG_DB` | `localhost` / `5432` / `postgres` / `123456` / `petverse_ai` | 会话消息、checkpoint 记忆、知识库、健康报告、缓存 |
 | `PG_POOL_MIN` / `PG_POOL_MAX` | `1` / `10` | 连接池 |
 | `PG_AUTO_CREATE_TABLES` | `true` | 启动时幂等补建 checkpoint 等表 |
-| `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB` | `localhost` / `6379` / 空 / `1` | 结果缓存与并发计数 |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` / `REDIS_DB` | `127.0.0.1` / `6379` / 空 / `1` | 结果缓存与并发计数（同机部署别写 `localhost`，Windows 会先走 `::1` 而超时） |
 | `OSS_ENDPOINT` / `OSS_ACCESS_KEY_ID` / `OSS_ACCESS_KEY_SECRET` / `OSS_BUCKET_NAME` / `OSS_DOMAIN` | `oss-cn-beijing.aliyuncs.com` / 空 | 对话附件持久化，与 Java 侧共用一个桶；缺项时上传接口报错 |
 
 ### 服务发现

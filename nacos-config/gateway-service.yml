@@ -66,6 +66,15 @@ spring:
           filters:
             # /api/shop/coupons/list -> /promotion/coupons/list，其余子路径同理
             - RewritePath=/api/shop/(?<segment>.*), /promotion/$\{segment}
+        # 营销活动与秒杀路径兼容：与优惠券同理，前端把活动/秒杀接口写在 /shop/** 下，
+        # 微服务版实际在 promotion-service 的 /promotion/** 下。
+        # 同样必须声明在下方 shop-service 的 /api/shop/** 之前。
+        - id: promotion-service-activity-compat
+          uri: lb://promotion-service
+          predicates:
+            - Path=/api/shop/activities/**,/api/shop/seckill/**,/api/shop/admin/activities/**
+          filters:
+            - RewritePath=/api/shop/(?<segment>.*), /promotion/$\{segment}
         - id: shop-service
           uri: lb://shop-service
           predicates:
@@ -111,7 +120,13 @@ auth:
     /api/shop/review/reply/page,
     /api/shop/review/summary/*,
     /api/shop/coupons/list,
-    /api/promotion/coupons/list
+    /api/promotion/coupons/list,
+    /api/promotion/activities/current,
+    /api/promotion/activities/*,
+    /api/promotion/activities/product/*,
+    /api/shop/activities/current,
+    /api/shop/activities/*,
+    /api/shop/activities/product/*
 
 petverse:
   gateway:
@@ -122,6 +137,9 @@ petverse:
       refill-per-second: 50
       ai-capacity: 10
       ai-refill-per-second: 2
+      # 秒杀接口独立桶：与常规接口隔离，秒杀突发流量不挤占普通业务配额
+      seckill-capacity: 300
+      seckill-refill-per-second: 50
 
 management:
   endpoints:

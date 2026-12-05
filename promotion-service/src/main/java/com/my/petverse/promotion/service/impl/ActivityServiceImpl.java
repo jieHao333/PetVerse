@@ -1,0 +1,480 @@
+package com.my.petverse.promotion.service.impl;
+
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.my.petverse.common.dto.promotion.ActivityDiscountDTO;
+import com.my.petverse.common.dto.promotion.ActivityDiscountQueryDTO;
+import com.my.petverse.common.dto.promotion.ActivityFormDTO;
+import com.my.petverse.common.dto.promotion.ActivityItemFormDTO;
+import com.my.petverse.common.dto.promotion.ActivityPageQueryDTO;
+import com.my.petverse.common.dto.promotion.OrderProductDTO;
+import com.my.petverse.common.entity.promotion.Activity;
+import com.my.petverse.common.entity.promotion.ActivityItem;
+import com.my.petverse.common.enums.ActivityStatus;
+import com.my.petverse.common.enums.ActivityType;
+import com.my.petverse.common.exception.BusinessException;
+import com.my.petverse.common.result.PageResult;
+import com.my.petverse.common.result.ResultCode;
+import com.my.petverse.common.vo.promotion.ActivityItemVO;
+import com.my.petverse.common.vo.promotion.ActivityVO;
+import com.my.petverse.common.vo.promotion.ProductActivityVO;
+import com.my.petverse.promotion.cache.SeckillStockCache;
+import com.my.petverse.promotion.constants.PromotionConstants;
+import com.my.petverse.promotion.mapper.ActivityMapper;
+import com.my.petverse.promotion.service.ActivityItemService;
+import com.my.petverse.promotion.service.ActivityService;
+import com.my.petverse.promotion.strategy.activity.ActivityRuleParser;
+import com.my.petverse.promotion.utils.PromotionUtils;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
+
+/**
+ * 营销活动服务实现类
+ * <p>
+ * 三类活动（限时折扣 / 满减 / 秒杀）共用同一套活动模型，区别只在 type：
+ * 秒杀活动在发布后会预热 Redis 活动库存，并走「Redis 预扣 + MQ 异步落单」链路；
+ * 限时折扣与满减走同步常规下单链路，优惠金额在 shop-service 下单试算时计算
+ */
+@Slf4j
+@Service
+@RequiredArgsConstructor
+public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> implements ActivityService {
+
+    private final ActivityItemService activityItemService;
+
+    /** 秒杀活动库存缓存（基础设施组件，无业务依赖，不会反向依赖活动域） */
+    private final SeckillStockCache seckillStockCache;
+
+    private final StringRedisTemplate redisTemplate;
+
+    /** 元与分的换算倍数（活动价在 DB 中以元存储，优惠计算统一用分） */
+    private static final BigDecimal CENT_RATE = BigDecimal.valueOf(100);
+
+    /** 默认提前预热秒数 */
+    private static final int DEFAULT_PREHEAT_SECONDS = 300;
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public Long saveActivity(ActivityFormDTO dto) {
+        // 1.校验活动参数
+        validateActivityForm(dto);
+        // 2.保存活动主表（初始为草稿状态）
+        Activity activity = PromotionUtils.copyBean(dto, Activity.class);
+        activity.setStatus(ActivityStatus.DRAFT);
+        applyActivityDefaults(activity);
+        save(activity);
+        // 3.保存活动商品
+        saveActivityItems(activity.getId(), dto.getType(), dto.getItems());
+        return activity.getId();
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void updateActivity(ActivityFormDTO dto) {
+        Long id = dto.getId();
+        if (id == null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动ID不能为空");
+        }
+        // 1.仅草稿状态可修改，避免进行中的活动被改动导致已下单用户价格不一致
+        Activity activity = getById(id);
+        if (activity == null) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "活动不存在");
+        }
+        if (activity.getStatus() != ActivityStatus.DRAFT) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "仅草稿状态的活动可以修改");
+        }
+        // 2.校验活动参数
+        validateActivityForm(dto);
+        // 3.更新活动主表
+        Activity update = PromotionUtils.copyBean(dto, Activity.class);
+        applyActivityDefaults(update);
+        updateById(update);
+        // 4.全量替换活动商品（草稿态尚未产生订单，可安全重建）
+        activityItemService.remove(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ActivityItem>()
+                        .eq(ActivityItem::getActivityId, id));
+        saveActivityItems(id, dto.getType(), dto.getItems());
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void publishActivity(Long id) {
+        Activity activity = getById(id);
+        if (activity == null) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "活动不存在");
+        }
+        if (activity.getStatus() != ActivityStatus.DRAFT) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "仅草稿状态的活动可以发布");
+        }
+        if (activity.getEndTime().isBefore(LocalDateTime.now())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动结束时间早于当前时间，无法发布");
+        }
+        // 必须至少配置一个活动商品
+        List<ActivityItem> items = activityItemService.listByActivityId(id);
+        if (PromotionUtils.isEmpty(items)) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动未配置任何商品，无法发布");
+        }
+        // 条件更新：仅草稿可发布，并发发布只有一个成功
+        int updated = baseMapper.transferStatus(id, ActivityStatus.DRAFT.getValue(),
+                ActivityStatus.PUBLISHED.getValue(), null);
+        if (updated == 0) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动状态已变化，请刷新后重试");
+        }
+        // 秒杀活动立即预热 Redis（若已进入预热窗口），保证发布后第一时间可用
+        if (activity.getType() != null && activity.getType().isSeckill()) {
+            activity.setStatus(ActivityStatus.PUBLISHED);
+            seckillStockCache.preheat(activity, items);
+        }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void offlineActivity(Long id) {
+        Activity activity = getById(id);
+        if (activity == null) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "活动不存在");
+        }
+        if (activity.getStatus() != ActivityStatus.PUBLISHED && activity.getStatus() != ActivityStatus.RUNNING) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "仅已发布或进行中的活动可以下线");
+        }
+        // 条件更新：仅已发布/进行中可下线
+        int updated = baseMapper.transferStatus(id, activity.getStatus().getValue(),
+                ActivityStatus.OFFLINE.getValue(), null);
+        if (updated == 0) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动状态已变化，请刷新后重试");
+        }
+        // 清理 Redis 预热数据，避免下线后仍能通过 Lua 预扣
+        seckillStockCache.evict(id, activityItemService.listByActivityId(id));
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public void deleteActivity(Long id) {
+        Activity activity = getById(id);
+        if (activity == null || activity.getStatus() != ActivityStatus.DRAFT) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "仅草稿状态的活动可以删除");
+        }
+        // 条件删除：仅草稿可删
+        boolean removed = remove(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<Activity>()
+                .eq(Activity::getId, id)
+                .eq(Activity::getStatus, ActivityStatus.DRAFT));
+        if (!removed) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动状态已变化，请刷新后重试");
+        }
+        activityItemService.remove(
+                new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<ActivityItem>()
+                        .eq(ActivityItem::getActivityId, id));
+    }
+
+    @Override
+    public PageResult<ActivityVO> queryActivityPage(ActivityPageQueryDTO query) {
+        String name = query.getName();
+        Page<Activity> page = lambdaQuery()
+                .eq(query.getType() != null, Activity::getType, query.getType())
+                .eq(query.getStatus() != null, Activity::getStatus, query.getStatus())
+                .like(StringUtils.hasText(name), Activity::getName, name)
+                .orderByDesc(Activity::getCreateTime)
+                .page(new Page<>(query.getPageNum(), query.getPageSize()));
+        List<ActivityVO> list = PromotionUtils.copyList(page.getRecords(), ActivityVO.class);
+        list.forEach(this::fillActivityVO);
+        return PageResult.of(page.getTotal(), page.getCurrent(), page.getSize(), list);
+    }
+
+    @Override
+    public ActivityVO queryActivityDetail(Long id) {
+        Activity activity = getById(id);
+        if (activity == null) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "活动不存在");
+        }
+        ActivityVO vo = PromotionUtils.copyBean(activity, ActivityVO.class);
+        fillActivityVO(vo);
+        List<ActivityItem> items = activityItemService.listByActivityId(id);
+        vo.setItems(PromotionUtils.copyList(items, ActivityItemVO.class));
+        return vo;
+    }
+
+    @Override
+    public List<ActivityVO> queryCurrentActivities() {
+        List<Activity> activities = lambdaQuery()
+                .in(Activity::getStatus, ActivityStatus.PUBLISHED, ActivityStatus.RUNNING)
+                .ge(Activity::getEndTime, LocalDateTime.now())
+                .orderByDesc(Activity::getHot)
+                .orderByAsc(Activity::getBeginTime)
+                .list();
+        if (PromotionUtils.isEmpty(activities)) {
+            return PromotionUtils.emptyList();
+        }
+        return activities.stream().map(activity -> {
+            ActivityVO vo = PromotionUtils.copyBean(activity, ActivityVO.class);
+            fillActivityVO(vo);
+            vo.setItems(PromotionUtils.copyList(activityItemService.listByActivityId(activity.getId()),
+                    ActivityItemVO.class));
+            return vo;
+        }).collect(Collectors.toList());
+    }
+
+    @Override
+    public ProductActivityVO queryProductActivity(Long productId) {
+        List<ActivityItem> items = activityItemService.listByProductId(productId);
+        if (PromotionUtils.isEmpty(items)) {
+            return null;
+        }
+        // 过滤出当前在售窗口内的活动商品
+        LocalDateTime now = LocalDateTime.now();
+        for (ActivityItem item : items) {
+            Activity activity = getById(item.getActivityId());
+            if (activity == null || !activity.getStatus().isSellable()) {
+                continue;
+            }
+            if (now.isBefore(activity.getBeginTime()) || now.isAfter(activity.getEndTime())) {
+                continue;
+            }
+            return toProductActivityVO(activity, item);
+        }
+        return null;
+    }
+
+    @Override
+    public ActivityDiscountDTO queryActivityDiscount(ActivityDiscountQueryDTO query) {
+        Long activityId = query.getActivityId();
+        if (activityId == null) {
+            return null;
+        }
+        // 1.校验活动在售
+        Activity activity = requireSellableActivity(activityId);
+        // 2.查询活动商品
+        List<ActivityItem> items = activityItemService.listByActivityId(activityId);
+        if (PromotionUtils.isEmpty(items)) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动未配置任何商品");
+        }
+        Map<Long, ActivityItem> itemMap = items.stream()
+                .collect(Collectors.toMap(ActivityItem::getProductId, i -> i, (a, b) -> a));
+        // 3.组装出参：单价映射 + 满减优惠金额
+        ActivityDiscountDTO dto = new ActivityDiscountDTO()
+                .setActivityId(activityId)
+                .setActivityType(activity.getType().getValue())
+                .setJoinCoupon(Boolean.TRUE.equals(activity.getJoinCoupon()));
+        int totalAmount = 0;
+        for (OrderProductDTO product : query.getProductList()) {
+            ActivityItem item = itemMap.get(product.getId());
+            if (item == null) {
+                throw new BusinessException(ResultCode.BAD_REQUEST,
+                        "商品「" + product.getId() + "」不在本次活动范围内，请重新选择");
+            }
+            int activityPriceCent = item.getActivityPrice().multiply(CENT_RATE).intValue();
+            dto.getUnitPriceMap().put(product.getId(), activityPriceCent);
+            dto.getActivityPriceMap().put(product.getId(), item.getActivityPrice());
+            // product.getPrice() 是该行小计（单价 × 数量），用活动价重算小计用于满减门槛判断
+            int quantity = product.getPrice() / currentUnitPriceCent(item);
+            totalAmount += activityPriceCent * Math.max(quantity, 1);
+        }
+        // 4.满减活动计算优惠金额
+        if (activity.getType() == ActivityType.FULL_REDUCTION) {
+            int discount = ActivityRuleParser.calculateFullReduction(activity.getRuleJson(), totalAmount);
+            dto.setDiscountAmount(discount);
+            dto.setRule(ActivityRuleParser.describeFullReduction(activity.getRuleJson()));
+        } else {
+            dto.setRule(activity.getName());
+        }
+        return dto;
+    }
+
+    @Override
+    public void transferActivityStatus() {
+        LocalDateTime now = LocalDateTime.now();
+        // 1.已发布且到点 → 进行中
+        List<Activity> toStart = lambdaQuery()
+                .eq(Activity::getStatus, ActivityStatus.PUBLISHED)
+                .le(Activity::getBeginTime, now)
+                .list();
+        for (Activity activity : toStart) {
+            baseMapper.transferStatus(activity.getId(), ActivityStatus.PUBLISHED.getValue(),
+                    ActivityStatus.RUNNING.getValue(), now);
+        }
+        // 2.进行中且已过结束时间 → 已结束
+        List<Activity> toFinish = lambdaQuery()
+                .eq(Activity::getStatus, ActivityStatus.RUNNING)
+                .le(Activity::getEndTime, now)
+                .list();
+        for (Activity activity : toFinish) {
+            int updated = baseMapper.transferStatus(activity.getId(), ActivityStatus.RUNNING.getValue(),
+                    ActivityStatus.FINISHED.getValue(), null);
+            if (updated > 0) {
+                // 活动结束后清理预热标记，Redis key 依靠 TTL 自然淘汰
+                redisTemplate.delete(PromotionConstants.SECKILL_PREHEATED_KEY_PREFIX + activity.getId());
+            }
+        }
+    }
+
+    @Override
+    public void preheatSeckillActivities() {
+        LocalDateTime now = LocalDateTime.now();
+        // 查询已发布/进行中、且已进入预热窗口的秒杀活动
+        List<Activity> activities = lambdaQuery()
+                .in(Activity::getStatus, ActivityStatus.PUBLISHED, ActivityStatus.RUNNING)
+                .eq(Activity::getType, ActivityType.SECKILL)
+                .list();
+        if (PromotionUtils.isEmpty(activities)) {
+            return;
+        }
+        for (Activity activity : activities) {
+            int preheatSeconds = activity.getPreheatSeconds() == null || activity.getPreheatSeconds() <= 0
+                    ? DEFAULT_PREHEAT_SECONDS : activity.getPreheatSeconds();
+            // 未进入预热窗口则跳过
+            if (activity.getBeginTime().minusSeconds(preheatSeconds).isAfter(now)) {
+                continue;
+            }
+            // 已预热过则跳过（预热幂等，避免重复写 Redis）
+            if (seckillStockCache.isPreheated(activity.getId())) {
+                continue;
+            }
+            seckillStockCache.preheat(activity, activityItemService.listByActivityId(activity.getId()));
+        }
+    }
+
+    @Override
+    public Activity requireSellableActivity(Long activityId) {
+        Activity activity = getById(activityId);
+        if (activity == null) {
+            throw new BusinessException(ResultCode.NOT_FOUND, "活动不存在");
+        }
+        if (!activity.getStatus().isSellable()) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动已结束或已下线");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (now.isBefore(activity.getBeginTime())) {
+            throw new BusinessException(ResultCode.ACTIVITY_NOT_START, "活动尚未开始");
+        }
+        if (now.isAfter(activity.getEndTime())) {
+            throw new BusinessException(ResultCode.ACTIVITY_ENDED, "活动已结束");
+        }
+        return activity;
+    }
+
+    // ---------- 内部方法 ----------
+
+    /** 校验活动表单参数 */
+    private void validateActivityForm(ActivityFormDTO dto) {
+        if (dto.getBeginTime() == null || dto.getEndTime() == null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动开始时间与结束时间不能为空");
+        }
+        if (!dto.getEndTime().isAfter(dto.getBeginTime())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "活动结束时间必须晚于开始时间");
+        }
+        // 满减活动必须配置阶梯规则
+        if (dto.getType() == ActivityType.FULL_REDUCTION
+                && !ActivityRuleParser.isValidFullReduction(dto.getRuleJson())) {
+            throw new BusinessException(ResultCode.BAD_REQUEST,
+                    "满减活动必须配置有效的阶梯规则，格式如 {\"tiers\":[{\"threshold\":20000,\"discount\":3000}]}");
+        }
+        List<ActivityItemFormDTO> items = dto.getItems();
+        if (!PromotionUtils.isEmpty(items)) {
+            // 活动价不能高于原价
+            for (ActivityItemFormDTO item : items) {
+                if (item.getActivityPrice() != null && item.getOriginPrice() != null
+                        && item.getActivityPrice().compareTo(item.getOriginPrice()) > 0) {
+                    throw new BusinessException(ResultCode.BAD_REQUEST, "活动价不能高于原价");
+                }
+            }
+            // 同一活动内商品不能重复
+            long distinct = items.stream().map(ActivityItemFormDTO::getProductId).distinct().count();
+            if (distinct != items.size()) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "同一活动内不能重复配置相同商品");
+            }
+        }
+    }
+
+    /** 填充活动默认值 */
+    private void applyActivityDefaults(Activity activity) {
+        if (activity.getPreheatSeconds() == null || activity.getPreheatSeconds() <= 0) {
+            activity.setPreheatSeconds(DEFAULT_PREHEAT_SECONDS);
+        }
+        if (activity.getJoinCoupon() == null) {
+            activity.setJoinCoupon(false);
+        }
+        if (activity.getHot() == null) {
+            activity.setHot(false);
+        }
+        // 秒杀活动固定每人每商品限购 1 件（配合 activity_order_unique 唯一索引）
+        if (activity.getType() != null && activity.getType().isSeckill()) {
+            activity.setLimitPerUser(1);
+        } else if (activity.getLimitPerUser() == null || activity.getLimitPerUser() <= 0) {
+            activity.setLimitPerUser(1);
+        }
+    }
+
+    /** 保存活动商品列表 */
+    private void saveActivityItems(Long activityId, ActivityType type, List<ActivityItemFormDTO> items) {
+        if (PromotionUtils.isEmpty(items)) {
+            return;
+        }
+        List<ActivityItem> list = new ArrayList<>(items.size());
+        for (ActivityItemFormDTO itemDTO : items) {
+            ActivityItem item = PromotionUtils.copyBean(itemDTO, ActivityItem.class);
+            item.setActivityId(activityId);
+            item.setSoldNum(0);
+            // 秒杀活动强制限购 1 件
+            if (type != null && type.isSeckill()) {
+                item.setLimitPerUser(1);
+            } else if (item.getLimitPerUser() == null || item.getLimitPerUser() <= 0) {
+                item.setLimitPerUser(1);
+            }
+            if (item.getSort() == null) {
+                item.setSort(0);
+            }
+            list.add(item);
+        }
+        activityItemService.saveBatch(list);
+    }
+
+    /** 填充活动 VO 的派生字段（epoch 时间戳、规则描述） */
+    private void fillActivityVO(ActivityVO vo) {
+        if (vo == null) {
+            return;
+        }
+        if (vo.getBeginTime() != null) {
+            vo.setBeginTimeEpoch(PromotionUtils.toEpochSecond(vo.getBeginTime()));
+        }
+        if (vo.getEndTime() != null) {
+            vo.setEndTimeEpoch(PromotionUtils.toEpochSecond(vo.getEndTime()));
+        }
+        if (vo.getType() == ActivityType.FULL_REDUCTION) {
+            vo.setRuleDesc(ActivityRuleParser.describeFullReduction(vo.getRuleJson()));
+        }
+    }
+
+    /** 组装商品当前生效活动 VO */
+    private ProductActivityVO toProductActivityVO(Activity activity, ActivityItem item) {
+        ProductActivityVO vo = new ProductActivityVO();
+        vo.setProductId(item.getProductId());
+        vo.setActivityId(activity.getId());
+        vo.setActivityName(activity.getName());
+        vo.setActivityType(activity.getType().getValue());
+        vo.setActivityPrice(item.getActivityPrice());
+        vo.setOriginPrice(item.getOriginPrice());
+        vo.setStock(item.getStock());
+        vo.setLimitPerUser(item.getLimitPerUser());
+        vo.setBeginTimeEpoch(PromotionUtils.toEpochSecond(activity.getBeginTime()));
+        vo.setEndTimeEpoch(PromotionUtils.toEpochSecond(activity.getEndTime()));
+        vo.setSeckill(activity.getType().isSeckill());
+        return vo;
+    }
+
+    /** 商品原价（分），用于反推购买数量 */
+    private int currentUnitPriceCent(ActivityItem item) {
+        int origin = item.getOriginPrice().multiply(CENT_RATE).intValue();
+        return origin <= 0 ? 1 : origin;
+    }
+}
