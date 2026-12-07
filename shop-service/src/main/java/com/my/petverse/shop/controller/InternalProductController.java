@@ -40,6 +40,9 @@ public class InternalProductController {
         dto.setId(product.getId());
         dto.setName(product.getName());
         dto.setImageUrl(product.getImageUrl());
+        dto.setMerchantId(product.getMerchantId());
+        dto.setPrice(product.getPrice());
+        dto.setStatus(product.getStatus());
         dto.setCategory(product.getCategory());
         return dto;
     }

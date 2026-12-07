@@ -21,6 +21,15 @@ public class ProductSimpleInfoDTO implements Serializable {
     /** 商品主图（活动页展示用） */
     private String imageUrl;
 
+    /** 商家 ID（商家报名活动时校验商品归属） */
+    private Long merchantId;
+
+    /** 售价(元)（校验活动价必须低于原价） */
+    private java.math.BigDecimal price;
+
+    /** 上架状态：0-下架 1-上架（只有上架商品可报名活动） */
+    private Integer status;
+
     /** 商品分类：1-宠物用品 2-宠物食品 3-活体宠物 */
     private Integer category;
 }

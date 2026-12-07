@@ -13,6 +13,23 @@ from app.schemas import fail
 
 ROLE_ADMIN = "ADMIN"
 
+# user.role 自多角色改造后以逗号分隔存储（如 "ADMIN,MERCHANT"），判断时必须逐段比对
+ROLE_SEPARATOR = ","
+
+
+def has_role(raw: Optional[str], target: str) -> bool:
+    """判断逗号分隔的角色串中是否包含目标角色。
+
+    与后端 `UserRole.hasRole`、网关 `AuthGlobalFilter.hasRole` 保持同一语义：
+    整串全等会让「管理员 + 商家」这类组合身份丢掉管理员权限（ADMIN,MERCHANT != ADMIN）。
+    """
+    if not raw or not target:
+        return False
+    wanted = target.strip().upper()
+    if not wanted:
+        return False
+    return any(part.strip().upper() == wanted for part in raw.split(ROLE_SEPARATOR))
+
 
 def parse_uid(raw: Optional[str]) -> Optional[int]:
     """解析请求头里的用户 ID，缺失或非法时返回 None。"""
@@ -37,6 +54,6 @@ def admin_denied(x_user_id: Optional[str], x_user_role: Optional[str],
         return None
     if parse_uid(x_user_id) is None:
         return JSONResponse(status_code=200, content=fail(401, "未登录"))
-    if (x_user_role or "").strip().upper() == ROLE_ADMIN:
+    if has_role(x_user_role, ROLE_ADMIN):
         return None
     return JSONResponse(status_code=200, content=fail(403, f"仅管理员可管理{resource}"))
