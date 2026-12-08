@@ -23,7 +23,7 @@ import org.springframework.stereotype.Component;
 /**
  * 站内通知事件消费者：统一接收评论回复/评价回复/点赞三类通知事件并落库，
  * 至少投递一次语义下按消息 key（源实体ID）幂等去重，落库失败释放键交由容器重试；
- * 重试次数与原 maxReconsumeTimes = 5 保持一致，耗尽后转入死信队列
+ * 重试次数为 5 次，耗尽后转入死信队列
  */
 @Slf4j
 @Component

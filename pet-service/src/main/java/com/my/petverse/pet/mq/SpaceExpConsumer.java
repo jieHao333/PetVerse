@@ -23,9 +23,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * 动态发布事件消费者：异步为发布人的虚拟宠物发放经验奖励。
- * 替代原 space-service 事务内同步 Feign 调用，解耦发布主流程；
- * 消费失败（如 pet-service 瞬时异常）由监听容器自动重试，按动态ID去重保证不重复发放
+ * 动态发布事件消费者：异步为发布人的虚拟宠物发放经验奖励，解耦空间发布主流程；
+ * 消费失败由监听容器自动重试，按动态ID去重保证不重复发放
  */
 @Slf4j
 @Component

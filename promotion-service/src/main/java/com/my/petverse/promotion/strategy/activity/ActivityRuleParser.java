@@ -11,11 +11,10 @@ import java.util.List;
 
 /**
  * 活动规则解析器：解析 activity.rule_json 中的满减阶梯规则
- * <p>
+ *
  * 规则格式（金额单位为分）：
- * <pre>
  * {"tiers":[{"threshold":20000,"discount":3000},{"threshold":50000,"discount":8000}]}
- * </pre>
+ *
  * 表示「满 200 元减 30 元，满 500 元减 80 元」，取满足门槛的最高档
  */
 @Slf4j

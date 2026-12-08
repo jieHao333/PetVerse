@@ -193,7 +193,7 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product> impl
 
     /**
      * 回填商品当前生效的活动信息（活动价 / 活动库存 / 秒杀标识）
-     * <p>
+     *
      * 商城列表直接带出活动价，用户不必进入活动页即可看到优惠；
      * 活动服务不可用时由解析器降级为空，商品仍按原价正常展示
      */
@@ -216,7 +216,7 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product> impl
             vo.setActivityType(activity.getActivityType());
             vo.setActivityStock(activity.getStock());
             vo.setSeckill(activity.getSeckill());
-            // 满减活动的优惠在结算时按阶梯计算，商品列表不展示折后单价（与单体版口径一致）
+            // 满减活动的优惠在结算时按阶梯计算，商品列表不展示折后单价
             if (ActivityType.of(activity.getActivityType()) != ActivityType.FULL_REDUCTION) {
                 vo.setActivityPrice(activity.getActivityPrice());
             }

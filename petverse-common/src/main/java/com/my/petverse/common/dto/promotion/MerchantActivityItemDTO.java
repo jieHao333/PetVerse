@@ -10,7 +10,7 @@ import java.math.BigDecimal;
 
 /**
  * 商家报名活动商品的参数（前端入参）
- * <p>
+ *
  * 商家只填自己的商品、活动价与活动库存，活动本身（时间、类型、规则）由平台管理员创建。
  * 商品归属、上架状态与实际原价由 shop-service 校验后转成内部契约，发给 promotion-service
  */

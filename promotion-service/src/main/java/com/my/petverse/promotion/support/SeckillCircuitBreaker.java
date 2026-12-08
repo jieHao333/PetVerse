@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 秒杀熔断器（最小实现，不引入 Sentinel / Resilience4j）
- * <p>
+ *
  * 连续失败达到阈值后打开熔断，在熔断窗口内直接快速失败，避免 Redis / MQ 异常期间
  * 大量请求堆积在下游。失败计数使用本地 AtomicInteger：
  * 单实例部署足够，多实例场景下各实例独立熔断，代价是熔断触发稍慢，不影响正确性。

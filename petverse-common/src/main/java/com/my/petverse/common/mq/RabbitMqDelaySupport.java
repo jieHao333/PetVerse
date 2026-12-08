@@ -13,14 +13,13 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 延迟消息支持：用"TTL 队列 + 死信交换机"实现延迟投递，无需安装任何 RabbitMQ 插件。
- * <p>
+ *
  * 实现方式：为"延迟档位 + 目标 Exchange + 目标 RoutingKey"声明一个专用队列，
  * 队列参数 x-message-ttl 为延迟毫秒数、x-dead-letter-exchange 为目标 Exchange；
  * 消息先投递到该队列滞留，到期后由 RabbitMQ 自动转入死信流程，按目标 RoutingKey
  * 重新投递到目标 Exchange，消费者拿到的消息与普通消息完全一致。
- * <p>
- * 档位沿用原 RocketMQ 开源版的 18 个固定档位（1s/5s/10s/30s/1m…2h），
- * 因此调用方传入的 delayLevel 语义与取值保持不变。
+ *
+ * 提供 18 个固定延迟档位（1s/5s/10s/30s/1m…2h），调用方以 delayLevel 指定档位。
  */
 @Slf4j
 @Component

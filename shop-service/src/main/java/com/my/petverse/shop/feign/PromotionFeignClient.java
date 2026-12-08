@@ -51,7 +51,7 @@ public interface PromotionFeignClient {
 
     /**
      * 批量查询商品当前生效的活动（内部接口）
-     * <p>
+     *
      * 商品列表与购物车需要把活动价随商品一并返回，活动数据只能经内部接口读取
      */
     @PostMapping("/promotion/internal/activities/products")

@@ -27,7 +27,7 @@ import java.util.stream.Collectors;
 
 /**
  * 商家活动报名服务实现类
- * <p>
+ *
  * 职责边界：商家与商品的校验在本地完成，活动的合法性由 promotion-service 判定，
  * 因此这里不直接写 activity_item，也不直接改 Redis —— 避免活动域出现第二个写入方
  */
@@ -100,7 +100,7 @@ public class MerchantActivityServiceImpl implements MerchantActivityService {
 
     /**
      * 组装内部契约：带上已校验的商家 id 与商品原价
-     * <p>
+     *
      * 活动价必须低于商品原价（防止商家借活动涨价）；满减不改商品单价，不校验活动价
      */
     private MerchantActivityJoinDTO buildJoinDTO(Merchant merchant, Long activityId,

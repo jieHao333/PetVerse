@@ -22,7 +22,7 @@ import org.springframework.stereotype.Component;
 /**
  * 秒杀库存回补消费者：shop-service 在落单失败、订单超时取消、用户主动取消时发出消息，
  * 本消费者归还 Redis 预扣库存与限购计数。
- * <p>
+ *
  * 幂等由 seckill_release.lua 中的 SETNX 标记保证（同一 token 只回补一次），
  * 因此重复投递安全；消费失败抛异常触发容器重试，重试耗尽转入死信队列由人工排查
  */

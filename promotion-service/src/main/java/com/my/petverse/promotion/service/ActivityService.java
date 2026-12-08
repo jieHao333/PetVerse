@@ -47,7 +47,7 @@ public interface ActivityService extends IService<Activity> {
 
     /**
      * 批量查询商品当前生效的活动（商品列表 / 购物车批量展示活动价）
-     * <p>
+     *
      * 一次查询多件商品，避免逐个商品调用造成 N+1；无活动或活动不在售的商品不出现在结果中
      *
      * @param productIds 商品ID集合
@@ -63,7 +63,7 @@ public interface ActivityService extends IService<Activity> {
 
     /**
      * 扫描即将开始的秒杀活动并预热 Redis（定时任务调用）
-     * <p>
+     *
      * 预热属于活动生命周期的准备动作，放在活动域而不是秒杀域：
      * 秒杀域只负责交易（预扣、落单），若由它反向驱动活动状态就会形成循环依赖
      */

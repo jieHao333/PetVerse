@@ -45,7 +45,7 @@ public class OrderController {
 
     /**
      * 活动优惠试算（确认订单时预览满减抵扣，不落单、不扣库存）
-     * <p>
+     *
      * 与下单共用同一套试算逻辑，避免「确认订单」显示的金额和实际成单不一致
      */
     @PostMapping("/activity-preview")
@@ -73,7 +73,7 @@ public class OrderController {
 
     /**
      * 查询我在某活动商品上已购买的数量（商品详情页展示「还可购买 N 件」用）
-     * <p>
+     *
      * 只返回已购数量，限购额度由活动配置决定；真正的限购拦截在下单时执行
      */
     @GetMapping("/activity-purchased")

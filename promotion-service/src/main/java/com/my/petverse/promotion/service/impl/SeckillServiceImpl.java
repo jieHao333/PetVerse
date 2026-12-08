@@ -36,17 +36,16 @@ import static com.my.petverse.promotion.constants.PromotionConstants.FIELD_USER_
 
 /**
  * 秒杀服务实现类（交易域）
- * <p>
+ *
  * 链路：用户请求 → 接口防刷 → Redis Lua 原子预扣（时间窗/库存/限购）→ 写结果 key →
  * 发 MQ 异步落单 → 立即返回「排队中」+ token，前端凭 token 轮询结果。
- * <p>
+ *
  * 设计要点：
- * <ul>
- *   <li>Redis 活动库存由本服务独占，shop-service 不引入 Redis，避免双写职责混乱；</li>
- *   <li>预扣成功但 MQ 发送失败时立即回补 Redis 并报错，不留悬挂预扣；</li>
- *   <li>Redis 不可用时直接拒绝秒杀，不降级到直打 DB，宁可少卖不可雪崩；</li>
- *   <li>结果 key 记录 userId，查询时校验归属，防止越权查看他人秒杀结果。</li>
- * </ul>
+ * - Redis 活动库存由本服务独占，shop-service 不引入 Redis，避免双写职责混乱；
+ * - 预扣成功但 MQ 发送失败时立即回补 Redis 并报错，不留悬挂预扣；
+ * - Redis 不可用时直接拒绝秒杀，不降级到直打 DB，宁可少卖不可雪崩；
+ * - 结果 key 记录 userId，查询时校验归属，防止越权查看他人秒杀结果。
+ *
  * 依赖方向：本类 → ActivityService（校验活动有效性）→ SeckillStockCache（基础设施），
  * 全程单向，不存在循环依赖
  */
@@ -207,7 +206,7 @@ public class SeckillServiceImpl implements SeckillService {
 
     /**
      * 限购命中后回查订单域真实已购数量，必要时校准 Redis 计数并重试一次预扣
-     * <p>
+     *
      * 场景：用户取消（或超时取消）了秒杀订单，Redis 的「用户已购数量」本应随库存回补一起归还，
      * 但回补消息丢失、Redis 重启或键被清理都会让计数偏高，用户从此再也抢不到（报「已参与过该活动」）。
      * 这里以订单域「未取消订单的已购数量」为准修正计数后再预扣一次：真正达到限购的用户仍会被拒绝，

@@ -54,7 +54,7 @@ public interface ActivityItemService extends IService<ActivityItem> {
 
     /**
      * 释放幂等记录（秒杀订单取消/超时后由 shop-service 调用）
-     * <p>
+     *
      * 限购额度已随订单取消归还，记录也必须物理删除，
      * 否则用户重新参与秒杀时落单会被唯一索引判为重复投递，直接返回那笔已取消的订单
      *

@@ -21,7 +21,7 @@ import org.springframework.stereotype.Component;
 
 /**
  * 秒杀落单消费者：promotion-service 完成 Redis 预扣后发出的消息在此异步落库。
- * <p>
+ *
  * 使用秒杀专用容器工厂，与常规业务队列隔离，避免秒杀流量突发时拖慢其他业务。
  * 幂等由 activity_order_unique 唯一索引保证，消息重复投递安全；
  * 消费失败抛异常触发容器重试，重试耗尽转入死信队列由人工排查

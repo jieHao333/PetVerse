@@ -106,7 +106,7 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
 
     /**
      * 将配置的支付超时分钟数解析为延迟档位与实际分钟数：
-     * 取分钟数 ≥ 配置值的第一个档位（保持与原实现一致的档位取整行为）；
+     * 取分钟数 ≥ 配置值的第一个档位；
      * 前端倒计时与实际自动取消均以档位真实分钟数为准，保证两者一致
      */
     private int[] resolvePayTimeoutDelay() {
@@ -406,7 +406,7 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
 
     /**
      * 常规活动（限时折扣 / 满减）每人限购校验
-     * <p>
+     *
      * 秒杀靠 Redis 预扣 + 活动幂等记录保证每人一单，常规活动没有这层约束，
      * 必须在落单前按「单笔数量」与「累计已购（不含已取消订单）」双重校验，
      * 否则同一用户可以换着批次反复下单把活动库存买空

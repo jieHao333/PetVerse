@@ -2,17 +2,16 @@ package com.my.petverse.common.mq;
 
 /**
  * RabbitMQ 队列命名契约。
- * <p>
- * 队列名沿用原 RocketMQ 的 consumerGroup：RabbitMQ 中"一个队列 + 一个消费者"即对应
- * RocketMQ 中"一个消费组拿到一份消息"，因此队列名与消费组名保持一致，便于对照历史日志与监控。
- * 同时集中定义死信交换机/队列与延迟队列的命名规则。
+ *
+ * RabbitMQ 中"一个队列 + 一个消费者"即对应"一个消费组拿到一份消息"，因此队列名与消费组名保持一致，
+ * 便于对照日志与监控；同时集中定义死信交换机/队列与延迟队列的命名规则。
  */
 public final class MqQueues {
 
     private MqQueues() {
     }
 
-    // ---------- 业务队列（名字 = 原 RocketMQ consumerGroup） ----------
+    // ---------- 业务队列（名字 = 消费组名） ----------
 
     /** 宠物经验发放，消费 space-event-topic 的 created */
     public static final String PET_EXP = "pet-exp-consumer";
@@ -53,7 +52,7 @@ public final class MqQueues {
     /** 秒杀库存回补，消费 seckill-release-topic 的 release */
     public static final String SECKILL_RELEASE = "seckill-release-consumer";
 
-    // ---------- 死信（重试耗尽后的兜底，对应原 RocketMQ 的 %DLQ%<consumerGroup>） ----------
+    // ---------- 死信（重试耗尽后的兜底） ----------
 
     /** 死信交换机：fanout，所有重试耗尽的消息统一转入，避免消息静默丢失 */
     public static final String DEAD_LETTER_EXCHANGE = "petverse.dlx";
@@ -74,7 +73,7 @@ public final class MqQueues {
 
     /**
      * 延迟队列名：TTL 是队列级参数，因此"延迟档位 + 目标交换机 + 目标 RoutingKey"共同决定一个队列。
-     * 队列内消息到期后经死信交换机投递到目标 Exchange，实现与原 RocketMQ 延迟消息一致的效果。
+     * 队列内消息到期后经死信交换机投递到目标 Exchange。
      */
     public static String delayQueue(String exchange, String routingKey, int delayLevel) {
         return DELAY_QUEUE_PREFIX + exchange + "." + routingKey + ".l" + delayLevel;

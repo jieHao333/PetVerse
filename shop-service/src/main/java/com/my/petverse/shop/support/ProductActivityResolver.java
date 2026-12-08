@@ -17,7 +17,7 @@ import java.util.stream.Collectors;
 
 /**
  * 商品活动信息解析器：向 promotion-service 批量查询商品当前生效的活动。
- * <p>
+ *
  * 活动库由 promotion-service 独占写入（守住「每服务独立库」约定），商品侧不能跨库直连
  * activity_item，只能经内部接口获取；活动服务不可用时降级为「无活动」，
  * 商品列表与购物车依旧按原价正常展示与结算

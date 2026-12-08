@@ -12,9 +12,9 @@ public interface ActivityItemMapper extends BaseMapper<ActivityItem> {
 
     /**
      * 条件扣减活动库存并累加已售数量（DB 侧防超卖兜底）
-     * <p>
+     *
      * 秒杀链路中 Redis 预扣挡掉绝大多数流量，此处是最终兜底：
-     * stock &gt;= quantity 才更新，影响行数为 0 即判定售罄
+     * stock >= quantity 才更新，影响行数为 0 即判定售罄
      *
      * @return 影响行数，0 表示库存不足
      */

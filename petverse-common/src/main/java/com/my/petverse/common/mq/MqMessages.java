@@ -12,14 +12,12 @@ import java.util.UUID;
 
 /**
  * 消息体与消息属性的统一编解码：屏蔽 RabbitMQ Message 细节，保证生产端与消费端对
- * "消息体编码、业务去重键、RoutingKey（原 tag）"的约定完全一致。
- * <p>
- * 与原 RocketMQ 实现的对应关系：
- * <ul>
- *   <li>消息体：JSON（UTF-8），与原 RocketMQTemplate 的 JSON 序列化结果一致；</li>
- *   <li>key（原 {@code RocketMQHeaders.KEYS}）：写入 messageId，消费端据此幂等去重；</li>
- *   <li>tag（原 {@code MessageExt#getTags()}）：即 RabbitMQ 的 RoutingKey。</li>
- * </ul>
+ * 消息体编码、业务去重键、RoutingKey 的约定完全一致。
+ *
+ * 约定：
+ * - 消息体：JSON（UTF-8）；
+ * - key：写入 messageId，消费端据此幂等去重；
+ * - tag：即 RabbitMQ 的 RoutingKey。
  */
 public final class MqMessages {
 
@@ -42,7 +40,7 @@ public final class MqMessages {
         MessageProperties properties = new MessageProperties();
         properties.setContentType(CONTENT_TYPE_JSON);
         properties.setContentEncoding(StandardCharsets.UTF_8.name());
-        // 持久化消息：与原 RocketMQ 同步发送的可靠性对齐
+        // 持久化消息：Broker 重启后消息不丢失
         properties.setDeliveryMode(MessageDeliveryMode.PERSISTENT);
         // 无业务键时退化为唯一 messageId，保证每条消息仍可被追踪
         properties.setMessageId(key == null || key.isEmpty() ? UUID.randomUUID().toString() : key);
@@ -62,8 +60,8 @@ public final class MqMessages {
     }
 
     /**
-     * 事件 tag：优先取实际投递的 RoutingKey（与原 MessageExt#getTags() 语义一致，
-     * 延迟消息经死信重新投递后 RoutingKey 即目标 tag），缺失时回退到消息头
+     * 事件 tag：优先取实际投递的 RoutingKey（延迟消息经死信重新投递后 RoutingKey 即目标 tag），
+     * 缺失时回退到消息头
      */
     public static String tag(Message message) {
         String routingKey = message.getMessageProperties().getReceivedRoutingKey();
@@ -74,7 +72,7 @@ public final class MqMessages {
     }
 
     /**
-     * 业务去重键：与原 MessageExt#getKeys() 语义一致；未携带业务键时返回 messageId，
+     * 业务去重键：优先取消息头中的业务键，未携带时返回 messageId，
      * 保证同一条消息重复投递时键值稳定
      */
     public static String key(Message message) {

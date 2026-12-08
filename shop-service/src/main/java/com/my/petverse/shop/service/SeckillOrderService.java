@@ -9,7 +9,7 @@ public interface SeckillOrderService {
 
     /**
      * 根据秒杀消息创建订单
-     * <p>
+     *
      * 幂等由 activity_order_unique 唯一索引保证：重复投递时直接返回已创建的订单 id。
      * 落单失败（DB 库存不足、商品下架等）时发 seckill-release 消息回补 Redis 并标记结果为失败
      *

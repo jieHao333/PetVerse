@@ -10,11 +10,11 @@ import java.util.Set;
 
 /**
  * 用户角色枚举
- * <p>
+ *
  * 一个用户可以同时拥有多个角色，数据库 user.role 字段以英文逗号分隔存储，
  * 例如 {@code "USER,MERCHANT"}、{@code "USER,ADMIN"}。
- * 单角色用户存单个值（如 {@code "USER"}），与旧数据完全兼容。
- * <p>
+ * 单角色用户存单个值（如 {@code "USER"}）。
+ *
  * 角色之间不做继承推导，只做显式包含判断；
  * 例外是 USER：任何拥有角色的用户都视为普通用户（USER 是所有人的基础身份），
  * 这样旧数据里只有 {@code "MERCHANT"} 的用户也不会被判定为"不是用户"。
@@ -41,7 +41,7 @@ public enum UserRole {
 
     /**
      * 根据单个角色编码获取枚举，未知编码默认返回普通用户。
-     * <p>
+     *
      * 注意：本方法只接受单个角色名，多角色字符串请用 {@link #parse(String)}
      */
     public static UserRole of(String name) {

@@ -38,17 +38,15 @@ import java.util.function.Supplier;
 
 /**
  * 秒杀落单服务实现类
- * <p>
+ *
  * 由 {@code SeckillOrderConsumer} 消费 seckill-order 消息后调用。
  * Redis 预扣已在 promotion-service 完成，此处负责 DB 侧最终兜底：
- * <ol>
- *   <li>抢占幂等记录（activity_order_unique 唯一索引，重复投递安全）；</li>
- *   <li>条件扣减活动库存（stock &gt;= quantity 才更新，DB 防超卖兜底）；</li>
- *   <li>创建秒杀订单与明细（金额按消息中的活动价）；</li>
- *   <li>发支付超时延迟消息；</li>
- *   <li>落单失败时发 seckill-release 消息回补 Redis 预扣。</li>
- * </ol>
- * <p>
+ * 1. 抢占幂等记录（activity_order_unique 唯一索引，重复投递安全）；
+ * 2. 条件扣减活动库存（stock >= quantity 才更新，DB 防超卖兜底）；
+ * 3. 创建秒杀订单与明细（金额按消息中的活动价）；
+ * 4. 发支付超时延迟消息；
+ * 5. 落单失败时发 seckill-release 消息回补 Redis 预扣。
+ *
  * 秒杀与优惠券互斥，因此不核销优惠券、不需要 Seata 全局事务，只用本地事务，
  * 降低开销与失败面。
  */
@@ -219,7 +217,7 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
 
     /**
      * 重复投递时回补本次多余的 Redis 预扣，并把本次 token 的结果指向已有订单
-     * <p>
+     *
      * 同一个用户可以并发提交出多个 token（快速连点/多标签页），落单只会成一笔订单，
      * 多余的预扣必须归还，否则活动库存会被凭空吃掉
      */

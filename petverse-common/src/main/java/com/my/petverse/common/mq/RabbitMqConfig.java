@@ -18,23 +18,20 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * RabbitMQ 公共配置：死信兜底、监听容器与重试策略。
- * <p>
- * 重试语义与原 RocketMQ 保持一致：
- * <ul>
- *   <li>消费方法抛出异常即视为消费失败，容器按退避策略在本地重试；</li>
- *   <li>重试次数对齐原 maxReconsumeTimes（默认 16 次，通知/点赞类消费者 5 次）；</li>
- *   <li>重试耗尽后拒绝消息且不重回队列，经死信交换机转入 petverse.dlq，
- *       对应原 RocketMQ 重试耗尽后进入 %DLQ%&lt;consumerGroup&gt; 的行为，消息不会静默丢失。</li>
- * </ul>
+ *
+ * 重试语义：
+ * - 消费方法抛出异常即视为消费失败，容器按退避策略在本地重试；
+ * - 重试次数：默认 16 次，通知/点赞类消费者 5 次；
+ * - 重试耗尽后拒绝消息且不重回队列，经死信交换机转入 petverse.dlq，消息不会静默丢失。
  */
 @Slf4j
 @Configuration
 public class RabbitMqConfig {
 
-    /** 与原 RocketMQ 默认 maxReconsumeTimes 对齐的重试次数 */
+    /** 默认重试次数（标准消费者） */
     public static final int DEFAULT_MAX_ATTEMPTS = 16;
 
-    /** 与原 maxReconsumeTimes = 5 的消费者对齐的重试次数 */
+    /** 短重试次数（通知、点赞类消费者） */
     public static final int SHORT_MAX_ATTEMPTS = 5;
 
     /** 默认容器工厂名，各消费者通过 containerFactory 引用 */
@@ -76,7 +73,7 @@ public class RabbitMqConfig {
         return buildFactory(configurer, connectionFactory, DEFAULT_MAX_ATTEMPTS);
     }
 
-    /** 通知/点赞类消费者：与原 maxReconsumeTimes = 5 保持一致 */
+    /** 通知/点赞类消费者：重试 5 次 */
     @Bean(SHORT_RETRY_LISTENER_FACTORY)
     public SimpleRabbitListenerContainerFactory mqShortRetryListenerContainerFactory(
             SimpleRabbitListenerContainerFactoryConfigurer configurer, ConnectionFactory connectionFactory) {
@@ -89,7 +86,7 @@ public class RabbitMqConfig {
         SimpleRabbitListenerContainerFactory factory = new SimpleRabbitListenerContainerFactory();
         // 先套用 spring.rabbitmq.listener.simple.* 配置，再覆盖本项目的约定项
         configurer.configure(factory, connectionFactory);
-        // 对应原 consumeThreadMax：初始 4 个并发消费者，消息积压时扩容到 16
+        // 并发消费者：初始 4 个，消息积压时扩容到 16
         factory.setConcurrentConsumers(4);
         factory.setMaxConcurrentConsumers(16);
         // 每次只预取少量消息，保证单条消息处理耗时长时不会在单实例内堆积

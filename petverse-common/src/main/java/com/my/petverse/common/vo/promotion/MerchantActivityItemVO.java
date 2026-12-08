@@ -9,7 +9,7 @@ import java.time.LocalDateTime;
 
 /**
  * 商家报名的活动商品明细
- * <p>
+ *
  * 活动域字段（活动名/类型/结束时间）由 promotion-service 填充，
  * 商品域字段（名称/主图/原价）由 shop-service 回填，两边各自只写自己库里的数据
  */

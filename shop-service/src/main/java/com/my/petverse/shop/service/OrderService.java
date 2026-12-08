@@ -99,7 +99,7 @@ public interface OrderService extends IService<ShopOrder> {
 
     /**
      * 统计买家在某活动中已购买指定商品的数量（不含已取消订单）
-     * <p>
+     *
      * 商品详情页据此展示「还可购买 N 件」并把数量上限收缩到剩余额度，
      * 真正的拦截仍在打造订单时进行，这里只是提前告知
      *
@@ -112,7 +112,7 @@ public interface OrderService extends IService<ShopOrder> {
 
     /**
      * 查询用户在某活动商品上仍未支付的订单ID
-     * <p>
+     *
      * 秒杀重复参与时用于给出可操作提示：有未支付订单就引导去支付/取消，
      * 没有才按限购拒绝
      *
@@ -125,7 +125,7 @@ public interface OrderService extends IService<ShopOrder> {
 
     /**
      * 活动优惠试算（只算价，不落单、不扣库存）
-     * <p>
+     *
      * 与下单共用同一套试算逻辑，保证「确认订单」里看到的金额与实际成单一致；
      * 满减活动在这里给出阶梯抵扣金额，限时折扣/秒杀的优惠已体现在单价里
      *

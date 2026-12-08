@@ -76,7 +76,7 @@ public interface UserService extends IService<User> {
 
     /**
      * 追加用户角色（内部接口，供 shop-service 商家入驻审批通过后调用）
-     * <p>
+     *
      * 一个用户可拥有多个角色，本方法只追加不覆盖：
      * 管理员开店后角色为 "USER,ADMIN,MERCHANT"，仍保留后台权限
      *
@@ -88,7 +88,7 @@ public interface UserService extends IService<User> {
 
     /**
      * 移除用户角色（内部接口，供商家撤销身份/冷静期结束后调用）
-     * <p>
+     *
      * 只移除指定角色，其他角色保留；移除后若为空则回落为 USER
      *
      * @param userId 用户ID

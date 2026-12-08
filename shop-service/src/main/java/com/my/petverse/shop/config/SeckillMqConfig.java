@@ -14,10 +14,10 @@ import org.springframework.context.annotation.Configuration;
 
 /**
  * 秒杀专用 RabbitMQ 监听容器工厂
- * <p>
+ *
  * 与常规 {@link RabbitMqConfig#LISTENER_FACTORY} 隔离：秒杀流量突发时积压只影响秒杀队列，
  * 不会拖慢订单超时、索引维护等常规业务。
- * <p>
+ *
  * 并发度受 HikariCP 连接池（每服务 20 连接）约束，
  * 并发消费者数不可超过连接池上限，否则线程会排队等待数据库连接。
  */

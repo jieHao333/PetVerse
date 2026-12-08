@@ -8,7 +8,7 @@ import java.math.BigDecimal;
 
 /**
  * 商家报名活动商品的内部契约（shop-service → promotion-service）
- * <p>
+ *
  * 与前端入参 {@link MerchantActivityItemDTO} 的区别：这里带上了已校验的商家 id 与商品原价。
  * 活动库只存价格快照，promotion-service 拿不到商品数据，因此原价必须由 shop-service 传入
  */

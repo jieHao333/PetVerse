@@ -160,7 +160,7 @@ public class AuthGlobalFilter implements GlobalFilter, Ordered {
 
     /**
      * 判断角色串中是否包含指定角色。
-     * <p>
+     *
      * 网关模块不依赖 petverse-common，因此在此本地实现：user.role 以逗号分隔存储多角色
      * （如 "USER,ADMIN"），只要其中任一角色匹配即视为拥有该角色
      *

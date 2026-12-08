@@ -24,8 +24,8 @@ import org.springframework.stereotype.Component;
 
 /**
  * 商户入驻审批通过事件消费者：异步将申请人角色升级为商家。
- * 替代原 shop-service 审批事务内的同步 Feign 调用，升级为覆盖写天然幂等，
- * 另按申请单ID去重防御重复投递；失败由监听容器重试直至成功（最终一致）
+ * 角色升级为覆盖写天然幂等，另按申请单ID去重防御重复投递；
+ * 失败由监听容器重试直至成功（最终一致）
  */
 @Slf4j
 @Component

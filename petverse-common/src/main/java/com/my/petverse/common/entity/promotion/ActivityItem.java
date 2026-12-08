@@ -10,7 +10,7 @@ import java.math.BigDecimal;
 
 /**
  * 活动商品实体，对应数据库表 activity_item
- * <p>
+ *
  * 活动库存独立于 product.stock：秒杀扣的是本表 stock，不影响商品常规售卖。
  * 这样秒杀库存泄漏不会波及常规交易，活动库存也可由运营独立配置营销配额。
  */

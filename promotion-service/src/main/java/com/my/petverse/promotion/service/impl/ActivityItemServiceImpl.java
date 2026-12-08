@@ -19,7 +19,7 @@ import java.util.List;
 
 /**
  * 活动商品服务实现类
- * <p>
+ *
  * 活动库存由 promotion-service 独占写入（守住「每服务独立库」约定）：
  * shop-service 通过内部接口扣减与回补，不跨库直连 activity_item 表
  */

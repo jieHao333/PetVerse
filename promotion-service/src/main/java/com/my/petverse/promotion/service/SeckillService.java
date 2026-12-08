@@ -5,7 +5,7 @@ import com.my.petverse.common.vo.promotion.SeckillResultVO;
 
 /**
  * 秒杀服务接口（交易域）
- * <p>
+ *
  * 只负责秒杀交易本身：预扣 → 发 MQ 异步落单 → 结果查询。
  * 活动生命周期（发布、下线、预热、状态流转）属于 {@link ActivityService}，
  * 本接口单向依赖活动域读取活动有效性，活动域不反向依赖本接口

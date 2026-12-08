@@ -185,7 +185,7 @@ public class CartServiceImpl extends ServiceImpl<CartItemMapper, CartItem> imple
 
     /**
      * 回填条目当前生效的活动信息（活动价 / 活动库存 / 限购 / 秒杀标识）
-     * <p>
+     *
      * 购物车按活动价展示与小计，结算时前端再按活动归集提交 activityId；
      * 活动服务不可用时降级为无活动，条目按商品售价展示
      */

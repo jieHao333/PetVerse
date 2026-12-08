@@ -46,7 +46,7 @@ import java.util.stream.Collectors;
 
 /**
  * 营销活动服务实现类
- * <p>
+ *
  * 三类活动（限时折扣 / 满减 / 秒杀）共用同一套活动模型，区别只在 type：
  * 秒杀活动在发布后会预热 Redis 活动库存，并走「Redis 预扣 + MQ 异步落单」链路；
  * 限时折扣与满减走同步常规下单链路，优惠金额在 shop-service 下单试算时计算
@@ -473,7 +473,7 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
 
     /**
      * 活动商品转 VO，并批量回填商品名与主图。
-     * <p>
+     *
      * activity_item 只存商品 id 与价格快照，名称/图片在 shop-service 的商品表，
      * 这里一次 Feign 批量查询后回填，避免逐条调用
      */

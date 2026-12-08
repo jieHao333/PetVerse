@@ -27,7 +27,7 @@ public interface ActivityOrderUniqueMapper extends BaseMapper<ActivityOrderUniqu
 
     /**
      * 物理删除幂等记录（秒杀订单取消/超时后调用）
-     * <p>
+     *
      * 必须物理删除：唯一索引 (activity_id, user_id, product_id) 不会因逻辑删除而释放槽位，
      * 留着已删行会让用户再也无法重新参与该活动商品的秒杀
      */

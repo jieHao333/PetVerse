@@ -13,19 +13,17 @@ import org.springframework.web.servlet.HandlerInterceptor;
 
 /**
  * Seata XID 跨服务透传。
- * <p>
- * 为什么需要它：Seata 的全局事务靠 XID 串起来，TM 开启全局事务后把 XID 放进 {@link RootContext}，
- * RM 执行 SQL 时取出 XID 向 TC 注册分支。这个上下文是 <b>ThreadLocal</b> 的，服务间通过 HTTP 调用
- * 时默认不会传过去——XID 一旦断链，下游的写入就不属于这个全局事务，回滚时自然带不走它，
- * 表现为"主服务回滚了，下游的券还是被核销了"。
- * <p>
- * 所以显式做两件事：
- * <ul>
- *   <li>出站：Feign 调用时把当前 XID 写进 {@code TX_XID} 请求头（见本类）；</li>
- *   <li>入站：收到请求后取出 XID 绑定到当前线程，请求结束解绑（见 {@link SeataXidWebConfig}）。</li>
- * </ul>
- * 头名沿用 Seata 官方约定 {@code TX_XID}，即使 Seata 自带的拦截器也被激活，重复绑定也是幂等的。
- * <p>
+ *
+ * Seata 全局事务依赖 XID 串联各分支：TM 开启全局事务后把 XID 放进 {@link RootContext}，
+ * RM 执行 SQL 时取出 XID 向 TC 注册分支。该上下文是 ThreadLocal 的，服务间通过 HTTP 调用时
+ * 默认不会传递——XID 一旦断链，下游的写入就不属于这个全局事务，回滚时无法一并撤销。
+ *
+ * 透传方式：
+ * - 出站：Feign 调用时把当前 XID 写进 {@code TX_XID} 请求头（见本类）；
+ * - 入站：收到请求后取出 XID 绑定到当前线程，请求结束解绑（见 {@link SeataXidWebConfig}）。
+ *
+ * 头名采用 Seata 官方约定 {@code TX_XID}，重复绑定是幂等的。
+ *
  * {@code @ConditionalOnClass} 让未引入 Seata 的服务（user/pet/space 等）自动跳过本配置。
  */
 @Slf4j

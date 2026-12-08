@@ -22,7 +22,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 /**
- * 动态检索索引消费者：异步维护 Elasticsearch 索引，替代原发布/修改/删除路径上的同步双写，
+ * 动态检索索引消费者：通过 MQ 异步维护 Elasticsearch 索引，发布/修改/删除路径不再同步双写，
  * 避免 ES 抖动拖慢主流程；索引操作以ID回表读取最新数据，天然幂等，失败由监听容器重试
  */
 @Slf4j

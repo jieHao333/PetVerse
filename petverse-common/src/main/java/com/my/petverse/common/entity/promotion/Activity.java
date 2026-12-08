@@ -13,7 +13,7 @@ import java.time.LocalDateTime;
 
 /**
  * 营销活动实体，对应数据库表 activity
- * <p>
+ *
  * 限时折扣 / 满减 / 秒杀三类活动共用该模型，区别只在 type 字段：
  * 秒杀活动会额外预热 Redis 活动库存并走异步落单链路
  */

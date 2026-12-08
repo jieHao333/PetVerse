@@ -7,7 +7,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 
 /**
  * 商城订单 Feign 客户端：秒杀限购命中时回查订单域的真实已购数量与未支付订单
- * <p>
+ *
  * 秒杀域只维护 Redis 侧的库存与限购计数，订单事实存放在 shop-service（每服务独立库），
  * 因此校准计数必须经内部接口回查，不允许跨库直连 shop_order
  */

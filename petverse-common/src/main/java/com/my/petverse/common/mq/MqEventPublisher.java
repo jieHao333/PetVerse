@@ -23,7 +23,7 @@ import java.util.concurrent.TimeUnit;
  * 2. 发送失败仅记日志不抛异常，保证主流程不被消息中间件拖垮；
  *    需要保证事件不丢的业务可用带兜底回调的 publishAfterCommit 重载；
  * 3. 提供事务提交后发送能力，避免"消息已发、事务回滚"导致的脏事件；
- * 4. 投递语义对齐原 RocketMQ 同步发送：等待 Broker 发布确认，并校验 mandatory 退回，
+ * 4. 投递语义：同步发送等待 Broker 发布确认，并校验 mandatory 退回，
  *    只有真正落到队列才返回 true。
  */
 @Slf4j
@@ -60,7 +60,7 @@ public class MqEventPublisher {
         return doSend(exchange, routingKey, payload, key, null);
     }
 
-    /** 发送延迟消息，delayLevel 沿用 RocketMQ 开源版固定档位（如 14=10分钟） */
+    /** 发送延迟消息，delayLevel 为固定延迟档位（如 14=10分钟） */
     public boolean publishDelayed(String exchange, String routingKey, Object payload, String key, int delayLevel) {
         return doSend(exchange, routingKey, payload, key, delayLevel);
     }
@@ -81,7 +81,7 @@ public class MqEventPublisher {
 
     /**
      * 事务提交后发送；未启用 MQ 或投递失败时执行 fallback。
-     * 单体版各模块同进程共存，可据此把跨服务事件降级为本地直接调用，避免事件丢失导致业务状态不一致
+     * 各模块同进程部署时可据此把跨服务事件降级为本地直接调用，避免事件丢失导致业务状态不一致
      */
     public void publishAfterCommit(String exchange, String routingKey, Object payload, String key, Runnable fallback) {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -142,7 +142,7 @@ public class MqEventPublisher {
 
     /**
      * 投递并等待发布确认：开启 publisher-confirm 时以 Broker 确认为准，
-     * 未开启时退化为只保证消息已写出（与原 RocketMQ 同步发送仍尽力而为）
+     * 未开启时退化为只保证消息已写出
      */
     private boolean send(RabbitTemplate template, String exchange, String routingKey, Message message)
             throws Exception {

@@ -50,7 +50,7 @@ public class InternalActivityController {
 
     /**
      * 批量查询商品当前生效的活动（shop-service 商品列表 / 购物车回填活动价时调用）
-     * <p>
+     *
      * 活动库由 promotion-service 独占，商品侧不跨库直连 activity_item，只能走此内部接口
      */
     @PostMapping("/products")
@@ -79,7 +79,7 @@ public class InternalActivityController {
 
     /**
      * 抢占秒杀下单幂等记录（shop-service 落单第一步调用）
-     * <p>
+     *
      * 依赖 activity_order_unique 的 (activity_id, user_id, product_id) 唯一索引：
      * 首次抢占返回 true，重复投递/并发提交返回 false 且 existingOrderId 为已创建的订单 id
      *
@@ -110,7 +110,7 @@ public class InternalActivityController {
 
     /**
      * 释放幂等记录（shop-service 在秒杀订单取消/支付超时后调用）
-     * <p>
+     *
      * 订单取消后限购额度已归还，幂等记录必须一并清掉，用户才能重新参与秒杀
      */
     @DeleteMapping("/order-unique")

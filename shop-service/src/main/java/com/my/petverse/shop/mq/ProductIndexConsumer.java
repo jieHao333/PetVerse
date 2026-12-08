@@ -52,7 +52,7 @@ public class ProductIndexConsumer {
                                             value = MqQueues.PRODUCT_INDEX)}),
                     exchange = @Exchange(value = MqTopics.PRODUCT_INDEX,
                             type = ExchangeTypes.TOPIC, durable = "true"),
-                    // 等价于原 selectorExpression 的四个 tag 并联
+                    // 四个 tag 并联绑定
                     key = {MqTopics.TAG_PRODUCT_UPSERT, MqTopics.TAG_PRODUCT_REMOVE,
                             MqTopics.TAG_PRODUCT_SHOP_RENAMED, MqTopics.TAG_PRODUCT_SHOP_CHANGED}),
             containerFactory = RabbitMqConfig.LISTENER_FACTORY)

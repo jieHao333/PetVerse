@@ -7,7 +7,7 @@ import lombok.Getter;
 
 /**
  * 营销活动类型枚举
- * <p>
+ *
  * 三类活动共用同一套活动模型（activity / activity_item），
  * 区别只在下单入口：限时折扣与满减走同步常规链路，秒杀走 Redis 预扣 + MQ 异步落单
  */

@@ -2,10 +2,9 @@ package com.my.petverse.common.mq;
 
 /**
  * RabbitMQ Exchange 与 RoutingKey 契约，生产者与消费者统一引用此处常量，避免硬编码不一致。
- * <p>
- * 映射规则：原 RocketMQ 的 topic 作为 RabbitMQ 的 topic 类型 Exchange 名称，
- * 原 RocketMQ 的 tag 作为 RoutingKey（消费端每个队列按需绑定一个或多个 RoutingKey，
- * 等价于原 selectorExpression 的 "tagA || tagB"）。
+ *
+ * 命名与绑定规则：topic 作为 topic 类型 Exchange 名称，tag 作为 RoutingKey；
+ * 消费端每个队列按需绑定一个或多个 RoutingKey，等价于按 tag 过滤订阅。
  * 各服务需配置 spring.rabbitmq.*，延迟消息由 TTL + 死信队列实现，支持任意档位。
  */
 public final class MqTopics {
