@@ -27,8 +27,10 @@ public class ActivityItemFormDTO implements Serializable {
     @NotNull(message = "商家ID不能为空")
     private Long merchantId;
 
-    /** 活动价（元） */
-    @NotNull(message = "活动价不能为空")
+    /**
+     * 活动价（元）：限时折扣 / 秒杀的成交价；
+     * 满减活动无需填写（商品单价不变，优惠按订单阶梯抵扣），传了会按原价覆盖
+     */
     @DecimalMin(value = "0.01", message = "活动价必须大于0")
     private BigDecimal activityPrice;
 

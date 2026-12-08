@@ -292,6 +292,8 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
                 .setActivityId(activityId)
                 .setActivityType(activity.getType().getValue())
                 .setJoinCoupon(Boolean.TRUE.equals(activity.getJoinCoupon()));
+        // 满减活动不改变商品单价：优惠只体现在订单级阶梯抵扣，单价与门槛都按商品售价计算
+        boolean fullReduction = activity.getType() == ActivityType.FULL_REDUCTION;
         int totalAmount = 0;
         for (OrderProductDTO product : query.getProductList()) {
             ActivityItem item = itemMap.get(product.getId());
@@ -299,10 +301,15 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
                 throw new BusinessException(ResultCode.BAD_REQUEST,
                         "商品「" + product.getId() + "」不在本次活动范围内，请重新选择");
             }
+            if (fullReduction) {
+                // product.getPrice() 是该行小计（商品售价 × 数量），直接作为满减门槛的累计金额
+                totalAmount += product.getPrice();
+                continue;
+            }
             int activityPriceCent = item.getActivityPrice().multiply(CENT_RATE).intValue();
             dto.getUnitPriceMap().put(product.getId(), activityPriceCent);
             dto.getActivityPriceMap().put(product.getId(), item.getActivityPrice());
-            // product.getPrice() 是该行小计（单价 × 数量），用活动价重算小计用于满减门槛判断
+            // product.getPrice() 是该行小计（单价 × 数量），用活动价重算小计用于订单总额
             int quantity = product.getPrice() / currentUnitPriceCent(item);
             totalAmount += activityPriceCent * Math.max(quantity, 1);
         }
@@ -451,6 +458,13 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
             ActivityItem item = PromotionUtils.copyBean(itemDTO, ActivityItem.class);
             item.setActivityId(activityId);
             item.setSoldNum(0);
+            // 满减是订单级优惠，商品单价不变：活动价强制对齐原价，避免叠加出双重折扣
+            if (type == ActivityType.FULL_REDUCTION) {
+                if (item.getOriginPrice() == null) {
+                    throw new BusinessException(ResultCode.BAD_REQUEST, "满减活动的商品必须填写原价");
+                }
+                item.setActivityPrice(item.getOriginPrice());
+            }
             // 秒杀活动强制限购 1 件
             if (type != null && type.isSeckill()) {
                 item.setLimitPerUser(1);
@@ -522,7 +536,10 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
         vo.setActivityId(activity.getId());
         vo.setActivityName(activity.getName());
         vo.setActivityType(activity.getType().getValue());
-        vo.setActivityPrice(item.getActivityPrice());
+        // 满减不改商品单价：不返回折后单价，前端按原价展示、结算时再按阶梯抵扣
+        if (activity.getType() != ActivityType.FULL_REDUCTION) {
+            vo.setActivityPrice(item.getActivityPrice());
+        }
         vo.setOriginPrice(item.getOriginPrice());
         vo.setStock(item.getStock());
         vo.setLimitPerUser(item.getLimitPerUser());

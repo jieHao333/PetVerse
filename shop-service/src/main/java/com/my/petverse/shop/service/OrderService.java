@@ -1,11 +1,13 @@
 package com.my.petverse.shop.service;
 
 import com.baomidou.mybatisplus.extension.service.IService;
+import com.my.petverse.common.dto.shop.OrderActivityPreviewDTO;
 import com.my.petverse.common.dto.shop.OrderBuyNowDTO;
 import com.my.petverse.common.dto.shop.OrderCreateDTO;
 import com.my.petverse.common.dto.shop.OrderPageQueryDTO;
 import com.my.petverse.common.entity.shop.ShopOrder;
 import com.my.petverse.common.result.PageResult;
+import com.my.petverse.common.vo.shop.OrderActivityPreviewVO;
 import com.my.petverse.common.vo.shop.OrderVO;
 
 /**
@@ -120,4 +122,15 @@ public interface OrderService extends IService<ShopOrder> {
      * @return 待支付订单ID，无则返回 null
      */
     Long findPendingOrderId(Long userId, Long activityId, Long productId);
+
+    /**
+     * 活动优惠试算（只算价，不落单、不扣库存）
+     * <p>
+     * 与下单共用同一套试算逻辑，保证「确认订单」里看到的金额与实际成单一致；
+     * 满减活动在这里给出阶梯抵扣金额，限时折扣/秒杀的优惠已体现在单价里
+     *
+     * @param dto 活动ID + 商品行（同一活动内）
+     * @return 商品金额、活动优惠、应付金额与规则说明
+     */
+    OrderActivityPreviewVO previewActivity(OrderActivityPreviewDTO dto);
 }

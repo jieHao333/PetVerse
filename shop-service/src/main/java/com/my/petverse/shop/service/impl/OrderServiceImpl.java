@@ -10,6 +10,7 @@ import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
 import com.my.petverse.common.dto.promotion.CouponDiscountDTO;
 import com.my.petverse.common.dto.promotion.OrderCouponDTO;
 import com.my.petverse.common.dto.promotion.OrderProductDTO;
+import com.my.petverse.common.dto.shop.OrderActivityPreviewDTO;
 import com.my.petverse.common.dto.shop.OrderBuyNowDTO;
 import com.my.petverse.common.dto.shop.OrderCreateDTO;
 import com.my.petverse.common.dto.shop.OrderPageQueryDTO;
@@ -30,6 +31,7 @@ import com.my.petverse.common.mq.message.SeckillReleaseMessage;
 import com.my.petverse.common.result.PageResult;
 import com.my.petverse.common.result.Result;
 import com.my.petverse.common.result.ResultCode;
+import com.my.petverse.common.vo.shop.OrderActivityPreviewVO;
 import com.my.petverse.common.vo.shop.OrderItemVO;
 import com.my.petverse.common.vo.shop.OrderVO;
 import com.my.petverse.shop.feign.PromotionFeignClient;
@@ -745,6 +747,41 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         }
         return orderItemMapper.findLatestOrderId(
                 userId, activityId, productId, OrderStatus.PENDING_PAYMENT.getCode());
+    }
+
+    @Override
+    public OrderActivityPreviewVO previewActivity(OrderActivityPreviewDTO dto) {
+        Map<Long, Integer> mergedItems = new TreeMap<>();
+        for (OrderActivityPreviewDTO.Item item : dto.getItems()) {
+            mergedItems.merge(item.getProductId(), item.getQuantity(), Integer::sum);
+        }
+        Map<Long, Product> products = new HashMap<>();
+        for (Product product : productMapper.selectBatchIds(mergedItems.keySet())) {
+            if (product.getStatus() == null || product.getStatus() != 1) {
+                throw new BusinessException(ResultCode.BAD_REQUEST, "商品已下架或不存在，请刷新后重试");
+            }
+            products.put(product.getId(), product);
+        }
+        if (products.size() != mergedItems.size()) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, "商品已下架或不存在，请刷新后重试");
+        }
+        // 与下单复用同一套试算，保证预览金额和实际成单金额一致
+        ActivityDiscountDTO discount = queryActivityDiscount(dto.getActivityId(), products, mergedItems);
+        BigDecimal totalAmount = BigDecimal.ZERO;
+        for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
+            Product product = products.get(entry.getKey());
+            BigDecimal activityPrice = discount.getActivityPriceMap().get(entry.getKey());
+            BigDecimal unitPrice = activityPrice != null ? activityPrice : product.getPrice();
+            totalAmount = totalAmount.add(unitPrice.multiply(BigDecimal.valueOf(entry.getValue())));
+        }
+        BigDecimal activityDiscount = discount.getDiscountAmount() == null
+                ? BigDecimal.ZERO : BigDecimal.valueOf(discount.getDiscountAmount(), 2);
+        OrderActivityPreviewVO vo = new OrderActivityPreviewVO();
+        vo.setTotalAmount(totalAmount);
+        vo.setActivityDiscountAmount(activityDiscount);
+        vo.setPayAmount(totalAmount.subtract(activityDiscount));
+        vo.setRule(discount.getRule());
+        return vo;
     }
 
     /** 查询订单并校验归属，防止越权访问他人订单 */

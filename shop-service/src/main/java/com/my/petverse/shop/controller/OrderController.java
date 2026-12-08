@@ -1,11 +1,13 @@
 package com.my.petverse.shop.controller;
 
 import com.my.petverse.common.context.UserContext;
+import com.my.petverse.common.dto.shop.OrderActivityPreviewDTO;
 import com.my.petverse.common.dto.shop.OrderBuyNowDTO;
 import com.my.petverse.common.dto.shop.OrderCreateDTO;
 import com.my.petverse.common.dto.shop.OrderPageQueryDTO;
 import com.my.petverse.common.result.PageResult;
 import com.my.petverse.common.result.Result;
+import com.my.petverse.common.vo.shop.OrderActivityPreviewVO;
 import com.my.petverse.common.vo.shop.OrderVO;
 import com.my.petverse.shop.service.OrderService;
 import jakarta.validation.Valid;
@@ -39,6 +41,16 @@ public class OrderController {
     @PostMapping("/buy-now")
     public Result<OrderVO> buyNow(@RequestBody @Valid OrderBuyNowDTO dto) {
         return Result.success(orderService.buyNow(UserContext.getUserId(), dto));
+    }
+
+    /**
+     * 活动优惠试算（确认订单时预览满减抵扣，不落单、不扣库存）
+     * <p>
+     * 与下单共用同一套试算逻辑，避免「确认订单」显示的金额和实际成单不一致
+     */
+    @PostMapping("/activity-preview")
+    public Result<OrderActivityPreviewVO> previewActivity(@RequestBody @Valid OrderActivityPreviewDTO dto) {
+        return Result.success(orderService.previewActivity(dto));
     }
 
     /** 支付订单（模拟支付，成功后生成取货码） */
