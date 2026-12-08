@@ -21,7 +21,6 @@ import com.my.petverse.common.vo.promotion.ActivityItemVO;
 import com.my.petverse.common.vo.promotion.ActivityVO;
 import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import com.my.petverse.promotion.cache.SeckillStockCache;
-import com.my.petverse.promotion.constants.PromotionConstants;
 import com.my.petverse.promotion.feign.ShopProductClient;
 import com.my.petverse.promotion.mapper.ActivityMapper;
 import com.my.petverse.promotion.service.ActivityItemService;
@@ -30,7 +29,6 @@ import com.my.petverse.promotion.strategy.activity.ActivityRuleParser;
 import com.my.petverse.promotion.utils.PromotionUtils;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
@@ -65,8 +63,6 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
 
     /** 商品查询：活动商品只存 id 与价格快照，名称与主图需回查商品服务 */
     private final ShopProductClient shopProductClient;
-
-    private final StringRedisTemplate redisTemplate;
 
     /** 元与分的换算倍数（活动价在 DB 中以元存储，优惠计算统一用分） */
     private static final BigDecimal CENT_RATE = BigDecimal.valueOf(100);
@@ -342,12 +338,9 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
                 .le(Activity::getEndTime, now)
                 .list();
         for (Activity activity : toFinish) {
-            int updated = baseMapper.transferStatus(activity.getId(), ActivityStatus.RUNNING.getValue(),
+            // 活动结束后 Redis 活动库存随 TTL 自然淘汰，这里只做状态流转
+            baseMapper.transferStatus(activity.getId(), ActivityStatus.RUNNING.getValue(),
                     ActivityStatus.FINISHED.getValue(), null);
-            if (updated > 0) {
-                // 活动结束后清理预热标记，Redis key 依靠 TTL 自然淘汰
-                redisTemplate.delete(PromotionConstants.SECKILL_PREHEATED_KEY_PREFIX + activity.getId());
-            }
         }
     }
 
@@ -369,10 +362,9 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
             if (activity.getBeginTime().minusSeconds(preheatSeconds).isAfter(now)) {
                 continue;
             }
-            // 已预热过则跳过（预热幂等，避免重复写 Redis）
-            if (seckillStockCache.isPreheated(activity.getId())) {
-                continue;
-            }
+            // 以商品为粒度补写，不能按活动整体跳过：活动开始后新增（补货/报名）的商品
+            // 若拿不到 Redis 活动库存，抢购时 Lua 会返回「未预热」；Redis 丢 key 时也需要自愈。
+            // preheat 内部对已存在的 key 不覆盖，保留已预扣的库存，因此每轮重复调用安全
             seckillStockCache.preheat(activity, activityItemService.listByActivityId(activity.getId()));
         }
     }

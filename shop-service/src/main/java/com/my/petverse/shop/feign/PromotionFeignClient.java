@@ -4,13 +4,17 @@ import com.my.petverse.common.dto.promotion.ActivityDiscountDTO;
 import com.my.petverse.common.dto.promotion.ActivityDiscountQueryDTO;
 import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
 import com.my.petverse.common.dto.promotion.CouponDiscountDTO;
+import com.my.petverse.common.dto.promotion.MerchantActivityJoinDTO;
 import com.my.petverse.common.dto.promotion.OrderCouponDTO;
 import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.result.Result;
+import com.my.petverse.common.vo.promotion.MerchantActivityItemVO;
+import com.my.petverse.common.vo.promotion.MerchantActivityVO;
 import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -93,4 +97,28 @@ public interface PromotionFeignClient {
                                    @RequestParam("status") int status,
                                    @RequestParam(value = "orderId", required = false) Long orderId,
                                    @RequestParam(value = "message", required = false) String message);
+
+    /** 可报名的活动列表（内部接口），商家身份由本服务校验后只传 merchantId */
+    @GetMapping("/promotion/internal/merchant-activities/available")
+    Result<List<MerchantActivityVO>> listMerchantAvailableActivities(@RequestParam("merchantId") Long merchantId);
+
+    /** 本店报名的活动商品明细（内部接口），商品名称/主图由本服务回填 */
+    @GetMapping("/promotion/internal/merchant-activities/items")
+    Result<List<MerchantActivityItemVO>> listMerchantActivityItems(@RequestParam("merchantId") Long merchantId,
+                                                                  @RequestParam(value = "activityId", required = false)
+                                                                  Long activityId);
+
+    /** 报名活动商品（内部接口）：活动域写库后立即预热秒杀库存 */
+    @PostMapping("/promotion/internal/merchant-activities/items")
+    Result<MerchantActivityItemVO> joinMerchantActivity(@RequestBody MerchantActivityJoinDTO dto);
+
+    /** 修改已报名的活动商品（内部接口）：秒杀活动同步 Redis 库存 */
+    @PutMapping("/promotion/internal/merchant-activities/items/{itemId}")
+    Result<MerchantActivityItemVO> updateMerchantActivityItem(@PathVariable("itemId") Long itemId,
+                                                             @RequestBody MerchantActivityJoinDTO dto);
+
+    /** 退出活动（内部接口）：删除报名记录并清理 Redis 活动库存 */
+    @DeleteMapping("/promotion/internal/merchant-activities/items/{itemId}")
+    Result<Void> quitMerchantActivity(@PathVariable("itemId") Long itemId,
+                                      @RequestParam("merchantId") Long merchantId);
 }

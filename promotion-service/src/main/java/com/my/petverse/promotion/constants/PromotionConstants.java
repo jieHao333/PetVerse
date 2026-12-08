@@ -57,9 +57,6 @@ public interface PromotionConstants {
     /** 秒杀接口防刷计数前缀（String，INCR + EXPIRE 1 秒） */
     String SECKILL_RATE_LIMIT_KEY_PREFIX = "prs:seckill:ratelimit:";
 
-    /** 活动已预热标记前缀（String，避免预热任务重复写入 Redis） */
-    String SECKILL_PREHEATED_KEY_PREFIX = "prs:seckill:preheated:";
-
     /** 秒杀结果缓存 TTL（秒）：30 分钟，前端轮询窗口 */
     long SECKILL_RESULT_TTL_SECONDS = 1800L;
 

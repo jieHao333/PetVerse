@@ -58,6 +58,18 @@ public class ActivityItemServiceImpl extends ServiceImpl<ActivityItemMapper, Act
     }
 
     @Override
+    public List<ActivityItem> listByMerchant(Long merchantId, Long activityId) {
+        if (merchantId == null) {
+            return List.of();
+        }
+        return lambdaQuery()
+                .eq(ActivityItem::getMerchantId, merchantId)
+                .eq(activityId != null, ActivityItem::getActivityId, activityId)
+                .orderByDesc(ActivityItem::getCreateTime)
+                .list();
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public boolean deductStock(Long activityItemId, int quantity) {
         // 条件更新：stock >= quantity 才扣减，并发下只有一个调用者成功，DB 层防超卖兜底

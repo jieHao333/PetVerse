@@ -58,9 +58,11 @@ public class SeckillStockCache {
     }
 
     /**
-     * 预热活动商品到 Redis（幂等，可重复调用）
+     * 批量预热活动商品到 Redis（幂等，可重复调用）
      * <p>
-     * 写入活动时间窗、活动库存、限购数与活动价，TTL 到活动结束后一天自动淘汰
+     * 以「活动商品」为粒度写入时间窗、活动库存、限购数与活动价，TTL 到活动结束后一天自动淘汰。
+     * 已在 Redis 中的商品不会被覆盖：Redis 库存可能已因预扣而小于 DB 库存，
+     * 重写会把已经卖出去的库存「复活」，造成超卖
      */
     public void preheat(Activity activity, List<ActivityItem> items) {
         if (activity == null || items == null || items.isEmpty()) {
@@ -75,26 +77,91 @@ public class SeckillStockCache {
         }
         long ttlSeconds = endEpoch - now + PromotionConstants.SECKILL_RELEASED_TTL_SECONDS;
         try {
+            int written = 0;
             for (ActivityItem item : items) {
-                String key = itemKey(activity.getId(), item.getProductId());
-                Map<String, String> hash = new HashMap<>(5);
-                hash.put(FIELD_BEGIN_TIME, String.valueOf(beginEpoch));
-                hash.put(FIELD_END_TIME, String.valueOf(endEpoch));
-                hash.put(FIELD_STOCK, String.valueOf(item.getStock() == null ? 0 : item.getStock()));
-                hash.put(FIELD_LIMIT_PER_USER,
-                        String.valueOf(item.getLimitPerUser() == null ? 1 : item.getLimitPerUser()));
-                hash.put(FIELD_ACTIVITY_PRICE,
-                        String.valueOf(item.getActivityPrice().multiply(CENT_RATE).longValue()));
-                redisTemplate.opsForHash().putAll(key, hash);
-                redisTemplate.expire(key, ttlSeconds, TimeUnit.SECONDS);
-                redisTemplate.expire(userKey(activity.getId(), item.getProductId()), ttlSeconds, TimeUnit.SECONDS);
+                if (writeItemIfAbsent(activity, item, beginEpoch, endEpoch, ttlSeconds)) {
+                    written++;
+                }
             }
-            redisTemplate.opsForValue().set(PromotionConstants.SECKILL_PREHEATED_KEY_PREFIX + activity.getId(),
-                    "1", ttlSeconds, TimeUnit.SECONDS);
-            log.info("秒杀活动预热完成，activityId={}, itemCount={}", activity.getId(), items.size());
+            if (written > 0) {
+                log.info("秒杀活动预热完成，activityId={}, itemCount={}, newlyPreheated={}",
+                        activity.getId(), items.size(), written);
+            }
         } catch (Exception e) {
-            // 预热失败仅告警，不阻塞活动；活动开始后由预热任务下一轮补写
+            // 预热失败仅告警，不阻塞活动；预热任务下一轮会按商品补写
             log.error("秒杀活动预热失败，activityId={}", activity.getId(), e);
+        }
+    }
+
+    /**
+     * 预热单个活动商品（商家报名秒杀商品后立即调用）
+     * <p>
+     * 报名是「活动发布之后」新增商品的入口：若预热只按活动做一次性标记，
+     * 后报名的商品会永远拿不到 Redis 活动库存，用户抢购时 Lua 直接返回 1（未预热），
+     * 前端只能看到「活动繁忙，请稍后再试」
+     */
+    public void preheatItem(Activity activity, ActivityItem item) {
+        if (activity == null || item == null) {
+            return;
+        }
+        long now = System.currentTimeMillis() / 1000;
+        long endEpoch = toEpochSecond(activity.getEndTime());
+        // 已结束的活动无需预热
+        if (endEpoch <= now) {
+            return;
+        }
+        long ttlSeconds = endEpoch - now + PromotionConstants.SECKILL_RELEASED_TTL_SECONDS;
+        try {
+            boolean written = writeItemIfAbsent(activity, item, toEpochSecond(activity.getBeginTime()),
+                    endEpoch, ttlSeconds);
+            if (written) {
+                log.info("秒杀商品预热完成，activityId={}, productId={}, stock={}",
+                        activity.getId(), item.getProductId(), item.getStock());
+            }
+        } catch (Exception e) {
+            log.error("秒杀商品预热失败，activityId={}, productId={}",
+                    activity.getId(), item.getProductId(), e);
+        }
+    }
+
+    /** 写入单个活动商品的预热数据；key 已存在时跳过并返回 false（保留已预扣的库存） */
+    private boolean writeItemIfAbsent(Activity activity, ActivityItem item,
+                                      long beginEpoch, long endEpoch, long ttlSeconds) {
+        String key = itemKey(activity.getId(), item.getProductId());
+        if (Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
+            return false;
+        }
+        Map<String, String> hash = new HashMap<>(5);
+        hash.put(FIELD_BEGIN_TIME, String.valueOf(beginEpoch));
+        hash.put(FIELD_END_TIME, String.valueOf(endEpoch));
+        hash.put(FIELD_STOCK, String.valueOf(item.getStock() == null ? 0 : item.getStock()));
+        hash.put(FIELD_LIMIT_PER_USER,
+                String.valueOf(item.getLimitPerUser() == null ? 1 : item.getLimitPerUser()));
+        hash.put(FIELD_ACTIVITY_PRICE,
+                String.valueOf(item.getActivityPrice().multiply(CENT_RATE).longValue()));
+        redisTemplate.opsForHash().putAll(key, hash);
+        redisTemplate.expire(key, ttlSeconds, TimeUnit.SECONDS);
+        redisTemplate.expire(userKey(activity.getId(), item.getProductId()), ttlSeconds, TimeUnit.SECONDS);
+        return true;
+    }
+
+    /**
+     * 同步活动库存到 Redis（商家调整活动库存后调用）
+     * <p>
+     * Redis 是秒杀的预扣基数，不同步会出现「页面显示有库存却抢不到」或超卖；
+     * 只改库存字段，不动用户已购计数；商品尚未预热时跳过，等预热任务按 DB 库存写入
+     */
+    public void syncStock(Long activityId, Long productId, int stock) {
+        String key = itemKey(activityId, productId);
+        try {
+            if (!Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
+                return;
+            }
+            redisTemplate.opsForHash().put(key, FIELD_STOCK, String.valueOf(Math.max(stock, 0)));
+            log.info("秒杀活动库存已同步到 Redis，activityId={}, productId={}, stock={}",
+                    activityId, productId, stock);
+        } catch (Exception e) {
+            log.error("同步秒杀活动库存失败，activityId={}, productId={}", activityId, productId, e);
         }
     }
 
@@ -103,22 +170,20 @@ public class SeckillStockCache {
         if (items == null || items.isEmpty()) {
             return;
         }
-        try {
-            for (ActivityItem item : items) {
-                redisTemplate.delete(itemKey(activityId, item.getProductId()));
-                redisTemplate.delete(userKey(activityId, item.getProductId()));
-            }
-            redisTemplate.delete(PromotionConstants.SECKILL_PREHEATED_KEY_PREFIX + activityId);
-            log.info("清理秒杀活动缓存完成，activityId={}", activityId);
-        } catch (Exception e) {
-            log.error("清理秒杀活动缓存失败，activityId={}", activityId, e);
+        for (ActivityItem item : items) {
+            evictItem(activityId, item.getProductId());
         }
+        log.info("清理秒杀活动缓存完成，activityId={}", activityId);
     }
 
-    /** 是否已预热过（避免预热任务重复写 Redis） */
-    public boolean isPreheated(Long activityId) {
-        return Boolean.TRUE.equals(redisTemplate.hasKey(
-                PromotionConstants.SECKILL_PREHEATED_KEY_PREFIX + activityId));
+    /** 清理单个商品的预热数据（活动下线时按商品逐个清理） */
+    public void evictItem(Long activityId, Long productId) {
+        try {
+            redisTemplate.delete(itemKey(activityId, productId));
+            redisTemplate.delete(userKey(activityId, productId));
+        } catch (Exception e) {
+            log.error("清理秒杀商品缓存失败，activityId={}, productId={}", activityId, productId, e);
+        }
     }
 
     /**

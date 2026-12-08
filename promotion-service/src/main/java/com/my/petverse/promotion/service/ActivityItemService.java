@@ -26,6 +26,14 @@ public interface ActivityItemService extends IService<ActivityItem> {
      */
     List<ActivityItem> listByProductIds(Collection<Long> productIds);
 
+    /**
+     * 查询某商家报名的活动商品（商家中心「我的活动商品」）
+     *
+     * @param merchantId 商家 id
+     * @param activityId 活动 id，为空时查询该商家全部报名记录
+     */
+    List<ActivityItem> listByMerchant(Long merchantId, Long activityId);
+
     /** 条件扣减活动库存（DB 防超卖兜底），返回是否成功 */
     boolean deductStock(Long activityItemId, int quantity);
 
