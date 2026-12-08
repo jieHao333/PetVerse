@@ -107,4 +107,17 @@ public interface OrderService extends IService<ShopOrder> {
      * @return 已购数量
      */
     Integer countActivityPurchased(Long userId, Long activityId, Long productId);
+
+    /**
+     * 查询用户在某活动商品上仍未支付的订单ID
+     * <p>
+     * 秒杀重复参与时用于给出可操作提示：有未支付订单就引导去支付/取消，
+     * 没有才按限购拒绝
+     *
+     * @param userId     买家用户ID
+     * @param activityId 活动ID
+     * @param productId  商品ID
+     * @return 待支付订单ID，无则返回 null
+     */
+    Long findPendingOrderId(Long userId, Long activityId, Long productId);
 }

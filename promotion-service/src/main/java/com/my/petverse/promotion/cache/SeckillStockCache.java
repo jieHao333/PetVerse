@@ -153,6 +153,22 @@ public class SeckillStockCache {
         }
     }
 
+    /**
+     * 重置用户已购计数（以订单域实际数据为准的补偿手段）
+     * <p>
+     * 限购命中时若订单域显示用户实际未达限购（订单已取消但回补计数丢失），
+     * 用真实已购数量覆盖 Redis 计数，让用户能正常再次参与；计数为 0 时直接删除该字段
+     */
+    public void resetUserBought(Long activityId, Long productId, Long userId, int bought) {
+        String key = userKey(activityId, productId);
+        String field = userId.toString();
+        if (bought <= 0) {
+            redisTemplate.opsForHash().delete(key, field);
+            return;
+        }
+        redisTemplate.opsForHash().put(key, field, String.valueOf(bought));
+    }
+
     /** 写入秒杀结果（前端轮询用） */
     public void writeResult(String token, Long userId, Long activityId, Long productId,
                             int status, Long orderId, String message) {

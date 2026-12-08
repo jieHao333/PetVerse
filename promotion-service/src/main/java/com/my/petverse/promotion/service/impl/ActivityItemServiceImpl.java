@@ -117,4 +117,15 @@ public class ActivityItemServiceImpl extends ServiceImpl<ActivityItemMapper, Act
                 .eq(ActivityOrderUnique::getProductId, productId)
                 .set(ActivityOrderUnique::getOrderId, orderId));
     }
+
+    @Override
+    public void releaseOrderUnique(Long activityId, Long userId, Long productId) {
+        if (activityId == null || userId == null || productId == null) {
+            return;
+        }
+        // 物理删除：唯一索引不会因逻辑删除释放槽位，留着已删行会让用户永久无法再次参与秒杀
+        int deleted = orderUniqueMapper.physicalDelete(activityId, userId, productId);
+        log.info("释放秒杀幂等记录，activityId={}, userId={}, productId={}, deleted={}",
+                activityId, userId, productId, deleted);
+    }
 }

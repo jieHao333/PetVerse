@@ -10,6 +10,7 @@ import com.my.petverse.promotion.cache.SeckillStockCache;
 import com.my.petverse.promotion.service.ActivityItemService;
 import com.my.petverse.promotion.service.ActivityService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -104,6 +105,19 @@ public class InternalActivityController {
                                     @RequestParam("productId") Long productId,
                                     @RequestParam("orderId") Long orderId) {
         activityItemService.fillOrderId(activityId, userId, productId, orderId);
+        return Result.success();
+    }
+
+    /**
+     * 释放幂等记录（shop-service 在秒杀订单取消/支付超时后调用）
+     * <p>
+     * 订单取消后限购额度已归还，幂等记录必须一并清掉，用户才能重新参与秒杀
+     */
+    @DeleteMapping("/order-unique")
+    public Result<Void> releaseOrderUnique(@RequestParam("activityId") Long activityId,
+                                           @RequestParam("userId") Long userId,
+                                           @RequestParam("productId") Long productId) {
+        activityItemService.releaseOrderUnique(activityId, userId, productId);
         return Result.success();
     }
 

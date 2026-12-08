@@ -9,6 +9,7 @@ import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.result.Result;
 import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import org.springframework.cloud.openfeign.FeignClient;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -78,6 +79,12 @@ public interface PromotionFeignClient {
                              @RequestParam("userId") Long userId,
                              @RequestParam("productId") Long productId,
                              @RequestParam("orderId") Long orderId);
+
+    /** 释放秒杀幂等记录（内部接口）：订单取消/超时后调用，让用户能重新参与秒杀 */
+    @DeleteMapping("/promotion/internal/activities/order-unique")
+    Result<Void> releaseOrderUnique(@RequestParam("activityId") Long activityId,
+                                    @RequestParam("userId") Long userId,
+                                    @RequestParam("productId") Long productId);
 
     /** 写入秒杀结果（内部接口），供前端轮询 */
     @PutMapping("/promotion/internal/activities/seckill/result")

@@ -8,10 +8,12 @@ import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.mq.MqEventPublisher;
 import com.my.petverse.common.mq.MqTopics;
 import com.my.petverse.common.mq.message.SeckillOrderMessage;
+import com.my.petverse.common.result.Result;
 import com.my.petverse.common.result.ResultCode;
 import com.my.petverse.common.vo.promotion.SeckillResultVO;
 import com.my.petverse.promotion.cache.SeckillStockCache;
 import com.my.petverse.promotion.constants.PromotionConstants;
+import com.my.petverse.promotion.feign.ShopOrderClient;
 import com.my.petverse.promotion.service.ActivityItemService;
 import com.my.petverse.promotion.service.ActivityService;
 import com.my.petverse.promotion.service.SeckillService;
@@ -65,6 +67,9 @@ public class SeckillServiceImpl implements SeckillService {
 
     private final SeckillCircuitBreaker circuitBreaker;
 
+    /** 商城订单域：限购命中时回查真实已购数量与未支付订单 */
+    private final ShopOrderClient shopOrderClient;
+
     /** 元与分的换算倍数 */
     private static final BigDecimal CENT_RATE = BigDecimal.valueOf(100);
 
@@ -103,7 +108,14 @@ public class SeckillServiceImpl implements SeckillService {
         }
         if (code != PromotionConstants.SECKILL_RESULT_OK) {
             circuitBreaker.recordSuccess();
-            throw toSeckillException(code);
+            // 限购命中：Redis 计数可能因订单取消回补丢失/消息消费失败而偏高，
+            // 回查订单域的真实已购数量校准后重试一次，避免用户被永久挡在门外
+            if (code == PromotionConstants.SECKILL_RESULT_LIMIT_EXCEEDED) {
+                code = resyncLimitAndRetry(activityId, productId, userId, quantity, item);
+            }
+            if (code != PromotionConstants.SECKILL_RESULT_OK) {
+                throw buildLimitOrSeckillException(code, userId, activityId, productId);
+            }
         }
         circuitBreaker.recordSuccess();
 
@@ -191,6 +203,63 @@ public class SeckillServiceImpl implements SeckillService {
         } catch (Exception e) {
             log.error("秒杀预扣回补失败，token={}", token, e);
         }
+    }
+
+    /**
+     * 限购命中后回查订单域真实已购数量，必要时校准 Redis 计数并重试一次预扣
+     * <p>
+     * 场景：用户取消（或超时取消）了秒杀订单，Redis 的「用户已购数量」本应随库存回补一起归还，
+     * 但回补消息丢失、Redis 重启或键被清理都会让计数偏高，用户从此再也抢不到（报「已参与过该活动」）。
+     * 这里以订单域「未取消订单的已购数量」为准修正计数后再预扣一次：真正达到限购的用户仍会被拒绝，
+     * 只是不会因为脏计数被误伤
+     *
+     * @return 重试后的 Lua 返回码，失败时仍是限购码
+     */
+    private int resyncLimitAndRetry(Long activityId, Long productId, Long userId, int quantity, ActivityItem item) {
+        Integer limit = item.getLimitPerUser();
+        if (limit == null || limit <= 0) {
+            return PromotionConstants.SECKILL_RESULT_LIMIT_EXCEEDED;
+        }
+        int bought;
+        try {
+            Result<Integer> result = shopOrderClient.countActivityPurchased(userId, activityId, productId);
+            bought = result == null || result.getData() == null ? 0 : result.getData();
+        } catch (Exception e) {
+            log.error("限购校准回查已购数量失败，activityId={}, productId={}, userId={}",
+                    activityId, productId, userId, e);
+            return PromotionConstants.SECKILL_RESULT_LIMIT_EXCEEDED;
+        }
+        // 订单域也显示已达限购：无需校准，按限购拒绝
+        if (bought + quantity > limit) {
+            return PromotionConstants.SECKILL_RESULT_LIMIT_EXCEEDED;
+        }
+        log.info("秒杀限购计数与实际已购不一致，校准后重试，activityId={}, productId={}, userId={}, dbBought={}, quantity={}",
+                activityId, productId, userId, bought, quantity);
+        try {
+            seckillStockCache.resetUserBought(activityId, productId, userId, bought);
+            return seckillStockCache.tryDeduct(activityId, productId, userId, quantity);
+        } catch (Exception e) {
+            log.error("限购校准后重试预扣失败，activityId={}, productId={}, userId={}",
+                    activityId, productId, userId, e);
+            return PromotionConstants.SECKILL_RESULT_LIMIT_EXCEEDED;
+        }
+    }
+
+    /** 限购类失败给出可操作提示：还有未支付订单时引导去支付/取消，而不是笼统说已参与过 */
+    private BusinessException buildLimitOrSeckillException(int code, Long userId, Long activityId, Long productId) {
+        if (code != PromotionConstants.SECKILL_RESULT_LIMIT_EXCEEDED) {
+            return toSeckillException(code);
+        }
+        try {
+            Result<Long> pending = shopOrderClient.findPendingOrderId(userId, activityId, productId);
+            if (pending != null && pending.getData() != null) {
+                return new BusinessException(ResultCode.LIMIT_EXCEEDED,
+                        "你还有一笔未支付的秒杀订单，请先完成支付或取消该订单后再参与秒杀");
+            }
+        } catch (Exception e) {
+            log.warn("查询未支付秒杀订单失败，按限购拒绝，userId={}, activityId={}", userId, activityId, e);
+        }
+        return toSeckillException(code);
     }
 
     /** Lua 返回码转业务异常 */

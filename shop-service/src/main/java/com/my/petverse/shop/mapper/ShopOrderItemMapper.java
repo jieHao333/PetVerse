@@ -39,4 +39,34 @@ public interface ShopOrderItemMapper extends BaseMapper<ShopOrderItem> {
                                          @Param("activityId") Long activityId,
                                          @Param("productId") Long productId,
                                          @Param("cancelledStatus") int cancelledStatus);
+
+    /**
+     * 查询用户在某活动商品上指定状态的最新订单ID
+     * <p>
+     * 秒杀重复参与时的差异化提示用：如果用户还有一笔未支付订单，
+     * 应该引导他去完成支付或取消，而不是笼统报「已达到限购」
+     *
+     * @param userId     买家用户ID
+     * @param activityId 活动ID
+     * @param productId  商品ID
+     * @param status     订单状态码
+     * @return 最新一笔订单ID，无记录返回 null
+     */
+    @Select("""
+            SELECT o.id
+            FROM shop_order o
+            JOIN shop_order_item oi ON oi.order_id = o.id
+            WHERE o.user_id = #{userId}
+              AND o.activity_id = #{activityId}
+              AND oi.product_id = #{productId}
+              AND o.status = #{status}
+              AND o.deleted = 0
+              AND oi.deleted = 0
+            ORDER BY o.create_time DESC, o.id DESC
+            LIMIT 1
+            """)
+    Long findLatestOrderId(@Param("userId") Long userId,
+                           @Param("activityId") Long activityId,
+                           @Param("productId") Long productId,
+                           @Param("status") int status);
 }

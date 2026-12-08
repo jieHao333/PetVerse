@@ -33,6 +33,7 @@ import java.math.BigDecimal;
 import java.security.SecureRandom;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -102,12 +103,32 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
             ActivityOrderUniqueDTO existing = callPromotion(() ->
                     promotionFeignClient.queryOrderUnique(msg.getActivityId(), msg.getUserId(), msg.getProductId()));
             if (existing != null && existing.getOrderId() != null) {
-                log.info("秒杀落单重复投递，幂等返回已有订单，orderId={}, token={}",
+                ShopOrder existingOrder = orderMapper.selectById(existing.getOrderId());
+                boolean cancelled = existingOrder == null
+                        || Objects.equals(existingOrder.getStatus(), OrderStatus.CANCELLED.getCode());
+                if (!cancelled) {
+                    log.info("秒杀落单重复投递，幂等返回已有订单，orderId={}, token={}",
+                            existing.getOrderId(), msg.getToken());
+                    // 本次预扣是多余的：回补 Redis 库存与限购计数，并把本次 token 的结果指向已有订单
+                    releaseDuplicateReservation(msg, existing.getOrderId());
+                    return existing.getOrderId();
+                }
+                // 原订单已取消（用户取消 / 支付超时）：幂等记录只是历史，清理后按新 token 重新落单，
+                // 否则用户重新秒杀会拿到那笔已取消的订单，等于被剥夺了再次参与的权利
+                log.info("秒杀原订单已取消，释放幂等记录后重新落单，oldOrderId={}, newToken={}",
                         existing.getOrderId(), msg.getToken());
-                return existing.getOrderId();
+                callPromotion(() -> promotionFeignClient.releaseOrderUnique(
+                        msg.getActivityId(), msg.getUserId(), msg.getProductId()));
+                Boolean reacquired = callPromotion(() -> promotionFeignClient.tryAcquireOrderUnique(uniqueDTO));
+                if (!Boolean.TRUE.equals(reacquired)) {
+                    log.error("秒杀幂等记录释放后仍抢占失败，放弃本次落单，token={}", msg.getToken());
+                    releaseAndMarkFailed(msg, "活动繁忙，请稍后再试");
+                    return null;
+                }
+            } else {
+                // 记录存在但订单未回填（上次落单中途失败）：继续尝试落单，由唯一索引兜底不重复
+                log.warn("秒杀幂等记录存在但订单未回填，重试落单，token={}", msg.getToken());
             }
-            // 记录存在但订单未回填（上次落单中途失败）：继续尝试落单，由唯一索引兜底不重复
-            log.warn("秒杀幂等记录存在但订单未回填，重试落单，token={}", msg.getToken());
         }
 
         // 2.校验商品与店铺
@@ -194,6 +215,21 @@ public class SeckillOrderServiceImpl implements SeckillOrderService {
                 release, "seckill-release:" + msg.getToken());
         // DB 侧活动库存若已扣减需回补（此处未扣减成功，无需回补 DB）
         markResult(msg, SeckillResultVO.STATUS_FAILED, null, reason);
+    }
+
+    /**
+     * 重复投递时回补本次多余的 Redis 预扣，并把本次 token 的结果指向已有订单
+     * <p>
+     * 同一个用户可以并发提交出多个 token（快速连点/多标签页），落单只会成一笔订单，
+     * 多余的预扣必须归还，否则活动库存会被凭空吃掉
+     */
+    private void releaseDuplicateReservation(SeckillOrderMessage msg, Long orderId) {
+        SeckillReleaseMessage release = new SeckillReleaseMessage(msg.getToken(), msg.getUserId(),
+                msg.getActivityId(), msg.getProductId(), msg.getQuantity(), orderId,
+                SeckillReleaseMessage.REASON_CREATE_FAILED);
+        mqEventPublisher.publish(MqTopics.SECKILL_RELEASE, MqTopics.TAG_SECKILL_RELEASE,
+                release, "seckill-release:" + msg.getToken());
+        markResult(msg, SeckillResultVO.STATUS_SUCCESS, orderId, null);
     }
 
     /** 写入秒杀结果，失败仅记日志（不影响落单主流程） */

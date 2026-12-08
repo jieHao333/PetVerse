@@ -636,14 +636,23 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
             if (seckillOrder) {
                 String token = querySeckillTokenQuietly(order, item.getProductId());
                 if (token == null) {
-                    log.error("秒杀订单缺少幂等令牌，跳过 Redis 回补，orderId={}", order.getId());
-                    continue;
+                    log.info("秒杀订单无幂等记录（可能已释放），跳过 Redis 回补，orderId={}", order.getId());
+                } else {
+                    SeckillReleaseMessage release = new SeckillReleaseMessage(token, order.getUserId(),
+                            order.getActivityId(), item.getProductId(), item.getQuantity(), order.getId(),
+                            SeckillReleaseMessage.REASON_TIMEOUT);
+                    mqEventPublisher.publish(MqTopics.SECKILL_RELEASE, MqTopics.TAG_SECKILL_RELEASE,
+                            release, "seckill-release:" + token);
                 }
-                SeckillReleaseMessage release = new SeckillReleaseMessage(token, order.getUserId(),
-                        order.getActivityId(), item.getProductId(), item.getQuantity(), order.getId(),
-                        SeckillReleaseMessage.REASON_TIMEOUT);
-                mqEventPublisher.publish(MqTopics.SECKILL_RELEASE, MqTopics.TAG_SECKILL_RELEASE,
-                        release, "seckill-release:" + token);
+                // 3.释放幂等记录：订单取消后限购额度已归还，用户应能重新参与秒杀；
+                //    不释放的话再次落单会被唯一索引判为重复投递，直接返回这笔已取消的订单
+                try {
+                    promotionFeignClient.releaseOrderUnique(
+                            order.getActivityId(), order.getUserId(), item.getProductId());
+                } catch (Exception e) {
+                    log.error("释放秒杀幂等记录失败，orderId={}, productId={}",
+                            order.getId(), item.getProductId(), e);
+                }
             }
         }
     }
@@ -727,6 +736,15 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         Integer purchased = orderItemMapper.sumActivityPurchasedQuantity(
                 userId, activityId, productId, OrderStatus.CANCELLED.getCode());
         return purchased == null ? 0 : purchased;
+    }
+
+    @Override
+    public Long findPendingOrderId(Long userId, Long activityId, Long productId) {
+        if (activityId == null || productId == null) {
+            return null;
+        }
+        return orderItemMapper.findLatestOrderId(
+                userId, activityId, productId, OrderStatus.PENDING_PAYMENT.getCode());
     }
 
     /** 查询订单并校验归属，防止越权访问他人订单 */
