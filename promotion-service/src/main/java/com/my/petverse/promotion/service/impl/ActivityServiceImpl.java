@@ -38,9 +38,12 @@ import org.springframework.util.StringUtils;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -232,23 +235,41 @@ public class ActivityServiceImpl extends ServiceImpl<ActivityMapper, Activity> i
 
     @Override
     public ProductActivityVO queryProductActivity(Long productId) {
-        List<ActivityItem> items = activityItemService.listByProductId(productId);
-        if (PromotionUtils.isEmpty(items)) {
-            return null;
+        List<ProductActivityVO> activities = queryProductActivities(List.of(productId));
+        return activities.isEmpty() ? null : activities.get(0);
+    }
+
+    @Override
+    public List<ProductActivityVO> queryProductActivities(Collection<Long> productIds) {
+        if (productIds == null || productIds.isEmpty()) {
+            return List.of();
         }
-        // 过滤出当前在售窗口内的活动商品
+        List<ActivityItem> items = activityItemService.listByProductIds(productIds);
+        if (PromotionUtils.isEmpty(items)) {
+            return List.of();
+        }
+        // 一次性取出涉及的活动，避免逐个活动查库
+        Set<Long> activityIds = items.stream().map(ActivityItem::getActivityId).collect(Collectors.toSet());
+        Map<Long, Activity> activityMap = listByIds(activityIds).stream()
+                .collect(Collectors.toMap(Activity::getId, a -> a, (a, b) -> a));
         LocalDateTime now = LocalDateTime.now();
+        Map<Long, ProductActivityVO> result = new LinkedHashMap<>();
         for (ActivityItem item : items) {
-            Activity activity = getById(item.getActivityId());
+            Activity activity = activityMap.get(item.getActivityId());
             if (activity == null || !activity.getStatus().isSellable()) {
                 continue;
             }
             if (now.isBefore(activity.getBeginTime()) || now.isAfter(activity.getEndTime())) {
                 continue;
             }
-            return toProductActivityVO(activity, item);
+            ProductActivityVO vo = toProductActivityVO(activity, item);
+            // 同一商品命中多个活动时秒杀优先（优惠力度最大），与商城列表口径一致
+            ProductActivityVO existing = result.get(item.getProductId());
+            if (existing == null || Boolean.TRUE.equals(vo.getSeckill())) {
+                result.put(item.getProductId(), vo);
+            }
         }
-        return null;
+        return List.copyOf(result.values());
     }
 
     @Override

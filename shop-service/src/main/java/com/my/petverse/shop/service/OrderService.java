@@ -94,4 +94,17 @@ public interface OrderService extends IService<ShopOrder> {
      * @return 核销后的订单信息
      */
     OrderVO completeOrder(Long userId, Long orderId, String pickupCode);
+
+    /**
+     * 统计买家在某活动中已购买指定商品的数量（不含已取消订单）
+     * <p>
+     * 商品详情页据此展示「还可购买 N 件」并把数量上限收缩到剩余额度，
+     * 真正的拦截仍在打造订单时进行，这里只是提前告知
+     *
+     * @param userId     买家用户ID
+     * @param activityId 活动ID
+     * @param productId  商品ID
+     * @return 已购数量
+     */
+    Integer countActivityPurchased(Long userId, Long activityId, Long productId);
 }

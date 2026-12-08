@@ -7,6 +7,7 @@ import com.my.petverse.common.dto.promotion.CouponDiscountDTO;
 import com.my.petverse.common.dto.promotion.OrderCouponDTO;
 import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.result.Result;
+import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -42,6 +43,14 @@ public interface PromotionFeignClient {
     /** 查询活动的全部活动商品（内部接口） */
     @GetMapping("/promotion/internal/activities/items")
     Result<List<ActivityItem>> listActivityItems(@RequestParam("activityId") Long activityId);
+
+    /**
+     * 批量查询商品当前生效的活动（内部接口）
+     * <p>
+     * 商品列表与购物车需要把活动价随商品一并返回，活动数据只能经内部接口读取
+     */
+    @PostMapping("/promotion/internal/activities/products")
+    Result<List<ProductActivityVO>> listProductActivities(@RequestBody List<Long> productIds);
 
     /** 条件扣减活动库存（内部接口），返回 false 表示库存不足 */
     @PutMapping("/promotion/internal/activities/items/deduct")

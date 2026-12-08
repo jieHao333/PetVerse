@@ -57,4 +57,24 @@ public class CartItemVO implements Serializable {
 
     /** 失效原因（有效时为空） */
     private String invalidReason;
+
+    // ---------- 当前生效的活动信息（无活动时均为 null） ----------
+
+    /** 活动ID（结算时同活动商品需一起提交，下单接口据此计算活动价） */
+    private Long activityId;
+
+    /** 活动类型：1-限时折扣 2-满减 3-秒杀 */
+    private Integer activityType;
+
+    /** 活动价(元)：为空表示按 price 成交 */
+    private BigDecimal activityPrice;
+
+    /** 活动剩余库存 */
+    private Integer activityStock;
+
+    /** 每人限购数量 */
+    private Integer limitPerUser;
+
+    /** 是否为秒杀活动（秒杀商品不参与购物车结算） */
+    private Boolean seckill;
 }

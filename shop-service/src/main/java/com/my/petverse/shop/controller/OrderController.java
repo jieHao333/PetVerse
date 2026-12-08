@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -56,6 +57,18 @@ public class OrderController {
     @GetMapping("/page")
     public Result<PageResult<OrderVO>> page(@Valid OrderPageQueryDTO dto) {
         return Result.success(orderService.pageMine(UserContext.getUserId(), dto));
+    }
+
+    /**
+     * 查询我在某活动商品上已购买的数量（商品详情页展示「还可购买 N 件」用）
+     * <p>
+     * 只返回已购数量，限购额度由活动配置决定；真正的限购拦截在下单时执行
+     */
+    @GetMapping("/activity-purchased")
+    public Result<Integer> countActivityPurchased(@RequestParam("activityId") Long activityId,
+                                                  @RequestParam("productId") Long productId) {
+        return Result.success(
+                orderService.countActivityPurchased(UserContext.getUserId(), activityId, productId));
     }
 
     /** 查询订单详情（仅本人可见） */

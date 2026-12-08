@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.extension.service.IService;
 import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
 import com.my.petverse.common.entity.promotion.ActivityItem;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -16,6 +17,14 @@ public interface ActivityItemService extends IService<ActivityItem> {
 
     /** 查询商品当前生效的活动商品（可能属于多个活动，返回全部候选） */
     List<ActivityItem> listByProductId(Long productId);
+
+    /**
+     * 批量查询多件商品的活动商品记录（商品列表 / 购物车批量展示活动价）
+     *
+     * @param productIds 商品ID集合
+     * @return 命中的活动商品记录，按商品ID去重前可能包含同一商品的多个活动
+     */
+    List<ActivityItem> listByProductIds(Collection<Long> productIds);
 
     /** 条件扣减活动库存（DB 防超卖兜底），返回是否成功 */
     boolean deductStock(Long activityItemId, int quantity);

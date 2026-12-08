@@ -8,6 +8,7 @@ import com.my.petverse.common.dto.shop.ProductSaveDTO;
 import com.my.petverse.common.dto.shop.ProductUpdateDTO;
 import com.my.petverse.common.entity.shop.Merchant;
 import com.my.petverse.common.entity.shop.Product;
+import com.my.petverse.common.enums.ActivityType;
 import com.my.petverse.common.enums.ProductCategory;
 import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.mq.MqEventPublisher;
@@ -16,11 +17,13 @@ import com.my.petverse.common.mq.message.ProductIndexMessage;
 import com.my.petverse.common.result.PageResult;
 import com.my.petverse.common.result.ResultCode;
 import com.my.petverse.common.vo.shop.ProductVO;
+import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import com.my.petverse.shop.mapper.MerchantMapper;
 import com.my.petverse.shop.mapper.ProductMapper;
 import com.my.petverse.shop.search.ProductSearchService;
 import com.my.petverse.shop.service.MerchantService;
 import com.my.petverse.shop.service.ProductService;
+import com.my.petverse.shop.support.ProductActivityResolver;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.BeanUtils;
 import org.springframework.stereotype.Service;
@@ -47,6 +50,9 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product> impl
     private final ProductSearchService productSearchService;
 
     private final MqEventPublisher mqEventPublisher;
+
+    /** 商品活动信息解析器：列表展示活动价时批量查询 promotion-service */
+    private final ProductActivityResolver activityResolver;
 
     @Override
     public ProductVO saveProduct(Long userId, ProductSaveDTO dto) {
@@ -160,6 +166,7 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product> impl
                     List<ProductVO> vos = products.stream()
                             .map(product -> toVO(product, shops.get(product.getMerchantId())))
                             .collect(Collectors.toList());
+                    fillActivityInfo(vos);
                     return PageResult.of(idPage.getTotal(), dto.getPageNum(), dto.getPageSize(), vos);
                 }
             }
@@ -180,7 +187,40 @@ public class ProductServiceImpl extends ServiceImpl<ProductMapper, Product> impl
         List<ProductVO> vos = page.getRecords().stream()
                 .map(product -> toVO(product, shops.get(product.getMerchantId())))
                 .collect(Collectors.toList());
+        fillActivityInfo(vos);
         return PageResult.of(page.getTotal(), page.getCurrent(), page.getSize(), vos);
+    }
+
+    /**
+     * 回填商品当前生效的活动信息（活动价 / 活动库存 / 秒杀标识）
+     * <p>
+     * 商城列表直接带出活动价，用户不必进入活动页即可看到优惠；
+     * 活动服务不可用时由解析器降级为空，商品仍按原价正常展示
+     */
+    private void fillActivityInfo(List<ProductVO> vos) {
+        if (vos == null || vos.isEmpty()) {
+            return;
+        }
+        Map<Long, ProductActivityVO> activities = activityResolver.resolve(
+                vos.stream().map(ProductVO::getId).collect(Collectors.toList()));
+        if (activities.isEmpty()) {
+            return;
+        }
+        for (ProductVO vo : vos) {
+            ProductActivityVO activity = activities.get(vo.getId());
+            if (activity == null) {
+                continue;
+            }
+            vo.setActivityId(activity.getActivityId());
+            vo.setActivityName(activity.getActivityName());
+            vo.setActivityType(activity.getActivityType());
+            vo.setActivityStock(activity.getStock());
+            vo.setSeckill(activity.getSeckill());
+            // 满减活动的优惠在结算时按阶梯计算，商品列表不展示折后单价（与单体版口径一致）
+            if (ActivityType.of(activity.getActivityType()) != ActivityType.FULL_REDUCTION) {
+                vo.setActivityPrice(activity.getActivityPrice());
+            }
+        }
     }
 
     /** keyword 为新的全文检索入口，name 保留兼容旧调用 */

@@ -243,6 +243,11 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
                     ? null : activityDiscount.getActivityPriceMap().get(entry.getKey());
             unitPriceMap.put(entry.getKey(), activityPrice != null ? activityPrice : product.getPrice());
         }
+        // 活动商品配置：查一次，既用于每人限购校验，也用于后续活动库存扣减
+        List<ActivityItem> activityItems = activityDiscount == null
+                ? List.of() : queryActivityItems(activityId, mergedItems.keySet());
+        // 每人限购校验必须在扣库存之前：单笔数量与累计已购都不能超过 limitPerUser
+        validateActivityPurchaseLimit(userId, activityId, activityItems, mergedItems);
         // 原子扣减商品库存（stock >= quantity 才更新），并发下防止超卖
         for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
             Product product = products.get(entry.getKey());
@@ -258,7 +263,7 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         }
         // 活动库存由 promotion-service 独占写入，条件扣减防超卖（DB 兜底）
         if (activityDiscount != null) {
-            deductActivityStockQuietly(activityId, mergedItems);
+            deductActivityStockQuietly(activityId, activityItems, mergedItems);
         }
         // 生成待支付订单与商品快照明细
         ShopOrder order = new ShopOrder();
@@ -371,13 +376,13 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
      * 扣减活动库存：活动库存由 promotion-service 独占写入（守住每服务独立库约定），
      * 这里通过内部接口条件扣减；失败时抛异常使本地事务回滚
      */
-    private void deductActivityStockQuietly(Long activityId, Map<Long, Integer> mergedItems) {
-        List<ActivityItem> items = queryActivityItems(activityId, mergedItems.keySet());
-        if (items.isEmpty()) {
+    private void deductActivityStockQuietly(Long activityId, List<ActivityItem> activityItems,
+                                            Map<Long, Integer> mergedItems) {
+        if (activityItems.isEmpty()) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "所选商品不在活动范围内，请重新选择");
         }
         // 按商品ID升序扣减，与其他事务保持同一加锁顺序
-        Map<Long, ActivityItem> itemMap = items.stream()
+        Map<Long, ActivityItem> itemMap = activityItems.stream()
                 .collect(Collectors.toMap(ActivityItem::getProductId, i -> i, (a, b) -> a));
         for (Map.Entry<Long, Integer> entry : new TreeMap<>(mergedItems).entrySet()) {
             ActivityItem item = itemMap.get(entry.getKey());
@@ -393,6 +398,40 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
             }
             if (result == null || !Boolean.TRUE.equals(result.getData())) {
                 throw new BusinessException(ResultCode.SOLD_OUT, "活动商品库存不足，请调整数量");
+            }
+        }
+    }
+
+    /**
+     * 常规活动（限时折扣 / 满减）每人限购校验
+     * <p>
+     * 秒杀靠 Redis 预扣 + 活动幂等记录保证每人一单，常规活动没有这层约束，
+     * 必须在落单前按「单笔数量」与「累计已购（不含已取消订单）」双重校验，
+     * 否则同一用户可以换着批次反复下单把活动库存买空
+     */
+    private void validateActivityPurchaseLimit(Long userId, Long activityId,
+                                              List<ActivityItem> activityItems,
+                                              Map<Long, Integer> mergedItems) {
+        if (activityId == null || activityItems.isEmpty()) {
+            return;
+        }
+        Map<Long, ActivityItem> itemMap = activityItems.stream()
+                .collect(Collectors.toMap(ActivityItem::getProductId, i -> i, (a, b) -> a));
+        for (Map.Entry<Long, Integer> entry : mergedItems.entrySet()) {
+            ActivityItem item = itemMap.get(entry.getKey());
+            // 不在活动范围内由库存扣减环节统一报错，此处只处理有限购配置的商品
+            if (item == null || item.getLimitPerUser() == null || item.getLimitPerUser() <= 0) {
+                continue;
+            }
+            int limit = item.getLimitPerUser();
+            int quantity = entry.getValue();
+            Integer purchased = orderItemMapper.sumActivityPurchasedQuantity(
+                    userId, activityId, entry.getKey(), OrderStatus.CANCELLED.getCode());
+            int bought = purchased == null ? 0 : purchased;
+            if (bought + quantity > limit) {
+                throw new BusinessException(ResultCode.BAD_REQUEST,
+                        "该活动商品每人限购 " + limit + " 件"
+                                + (bought > 0 ? "，你已购买 " + bought + " 件" : "，请调整数量"));
             }
         }
     }
@@ -678,6 +717,16 @@ public class OrderServiceImpl extends ServiceImpl<ShopOrderMapper, ShopOrder> im
         order.setFinishTime(LocalDateTime.now());
         updateById(order);
         return toVO(order, merchant.getShopName(), listItems(order.getId()));
+    }
+
+    @Override
+    public Integer countActivityPurchased(Long userId, Long activityId, Long productId) {
+        if (activityId == null || productId == null) {
+            return 0;
+        }
+        Integer purchased = orderItemMapper.sumActivityPurchasedQuantity(
+                userId, activityId, productId, OrderStatus.CANCELLED.getCode());
+        return purchased == null ? 0 : purchased;
     }
 
     /** 查询订单并校验归属，防止越权访问他人订单 */

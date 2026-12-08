@@ -10,10 +10,12 @@ import com.my.petverse.common.entity.shop.Product;
 import com.my.petverse.common.exception.BusinessException;
 import com.my.petverse.common.result.ResultCode;
 import com.my.petverse.common.vo.shop.CartItemVO;
+import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import com.my.petverse.shop.mapper.CartItemMapper;
 import com.my.petverse.shop.mapper.MerchantMapper;
 import com.my.petverse.shop.mapper.ProductMapper;
 import com.my.petverse.shop.service.CartService;
+import com.my.petverse.shop.support.ProductActivityResolver;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -36,6 +38,9 @@ public class CartServiceImpl extends ServiceImpl<CartItemMapper, CartItem> imple
     private final ProductMapper productMapper;
 
     private final MerchantMapper merchantMapper;
+
+    /** 商品活动信息解析器：购物车按活动价展示与结算 */
+    private final ProductActivityResolver activityResolver;
 
     /** 单个商品加购数量上限 */
     private static final int MAX_QUANTITY = 999;
@@ -73,7 +78,15 @@ public class CartServiceImpl extends ServiceImpl<CartItemMapper, CartItem> imple
         if (product.getStock() != null && item.getQuantity() > product.getStock()) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "加购数量超过库存，当前库存 " + product.getStock());
         }
-        return toVO(item, product, merchant);
+        CartItemVO vo = toVO(item, product, merchant);
+        // 加购响应即带出活动价与限购，前端不必再单独请求活动接口
+        ProductActivityVO activity = activityResolver.resolve(List.of(product.getId())).get(product.getId());
+        String activityError = activityQuantityError(activity, item.getQuantity());
+        if (activityError != null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, activityError);
+        }
+        applyActivity(vo, activity);
+        return vo;
     }
 
     @Override
@@ -94,13 +107,16 @@ public class CartServiceImpl extends ServiceImpl<CartItemMapper, CartItem> imple
         Map<Long, Merchant> merchants = merchantIds.isEmpty() ? Map.of()
                 : merchantMapper.selectBatchIds(merchantIds).stream()
                         .collect(Collectors.toMap(Merchant::getId, Function.identity()));
-        return items.stream()
+        List<CartItemVO> vos = items.stream()
                 .map(item -> {
                     Product product = products.get(item.getProductId());
                     Merchant merchant = product == null ? null : merchants.get(product.getMerchantId());
                     return toVO(item, product, merchant);
                 })
                 .collect(Collectors.toList());
+        // 批量回填活动价：购物车同样按活动价展示与结算
+        fillActivityInfo(vos);
+        return vos;
     }
 
     @Override
@@ -114,6 +130,13 @@ public class CartServiceImpl extends ServiceImpl<CartItemMapper, CartItem> imple
         requireSellableMerchant(product.getMerchantId());
         if (product.getStock() != null && dto.getQuantity() > product.getStock()) {
             throw new BusinessException(ResultCode.BAD_REQUEST, "购买数量超过库存，当前库存 " + product.getStock());
+        }
+        // 活动商品还需满足活动库存与每人限购，提前拦截避免结算时才失败
+        String activityError = activityQuantityError(
+                activityResolver.resolve(List.of(item.getProductId())).get(item.getProductId()),
+                dto.getQuantity());
+        if (activityError != null) {
+            throw new BusinessException(ResultCode.BAD_REQUEST, activityError);
         }
         item.setQuantity(dto.getQuantity());
         return updateById(item);
@@ -158,6 +181,62 @@ public class CartServiceImpl extends ServiceImpl<CartItemMapper, CartItem> imple
             throw new BusinessException(ResultCode.NOT_FOUND, "购物车条目不存在");
         }
         return item;
+    }
+
+    /**
+     * 回填条目当前生效的活动信息（活动价 / 活动库存 / 限购 / 秒杀标识）
+     * <p>
+     * 购物车按活动价展示与小计，结算时前端再按活动归集提交 activityId；
+     * 活动服务不可用时降级为无活动，条目按商品售价展示
+     */
+    private void fillActivityInfo(List<CartItemVO> vos) {
+        if (vos == null || vos.isEmpty()) {
+            return;
+        }
+        Map<Long, ProductActivityVO> activities = activityResolver.resolve(
+                vos.stream().map(CartItemVO::getProductId).collect(Collectors.toList()));
+        if (activities.isEmpty()) {
+            return;
+        }
+        for (CartItemVO vo : vos) {
+            applyActivity(vo, activities.get(vo.getProductId()));
+        }
+    }
+
+    /** 把活动信息写入购物车条目，activity 为空时保持无活动 */
+    private void applyActivity(CartItemVO vo, ProductActivityVO activity) {
+        if (activity == null) {
+            return;
+        }
+        vo.setActivityId(activity.getActivityId());
+        vo.setActivityType(activity.getActivityType());
+        vo.setActivityPrice(activity.getActivityPrice());
+        vo.setActivityStock(activity.getStock());
+        vo.setLimitPerUser(activity.getLimitPerUser());
+        vo.setSeckill(activity.getSeckill());
+    }
+
+    /**
+     * 校验购买数量是否超出活动库存与每人限购
+     *
+     * @return 超限时返回给买家的提示，未超限返回 null
+     */
+    private String activityQuantityError(ProductActivityVO activity, int quantity) {
+        if (activity == null) {
+            return null;
+        }
+        Integer limit = null;
+        String reason = null;
+        if (activity.getStock() != null && (limit == null || activity.getStock() < limit)) {
+            limit = activity.getStock();
+            reason = "活动商品仅剩 " + limit + " 件";
+        }
+        Integer perUser = activity.getLimitPerUser();
+        if (perUser != null && perUser > 0 && (limit == null || perUser < limit)) {
+            limit = perUser;
+            reason = "活动商品每人限购 " + limit + " 件";
+        }
+        return limit != null && quantity > limit ? reason : null;
     }
 
     /** DO 转 VO，附加商品与店铺信息（商品失效或店铺不可售时标记失效及原因） */

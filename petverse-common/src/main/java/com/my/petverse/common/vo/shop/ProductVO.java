@@ -58,4 +58,24 @@ public class ProductVO implements Serializable {
 
     /** 上架时间 */
     private LocalDateTime createTime;
+
+    // ---------- 当前生效的活动信息（无活动时均为 null） ----------
+
+    /** 活动ID */
+    private Long activityId;
+
+    /** 活动名称 */
+    private String activityName;
+
+    /** 活动类型：1-限时折扣 2-满减 3-秒杀 */
+    private Integer activityType;
+
+    /** 活动价(元)：为空表示按 price 成交（满减活动的优惠在结算时按阶梯计算） */
+    private BigDecimal activityPrice;
+
+    /** 活动剩余库存 */
+    private Integer activityStock;
+
+    /** 是否为秒杀商品：前端据此展示秒杀角标与秒杀下单入口 */
+    private Boolean seckill;
 }

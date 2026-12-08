@@ -14,6 +14,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -43,6 +44,16 @@ public class ActivityItemServiceImpl extends ServiceImpl<ActivityItemMapper, Act
     public List<ActivityItem> listByProductId(Long productId) {
         return lambdaQuery()
                 .eq(ActivityItem::getProductId, productId)
+                .list();
+    }
+
+    @Override
+    public List<ActivityItem> listByProductIds(Collection<Long> productIds) {
+        if (productIds == null || productIds.isEmpty()) {
+            return List.of();
+        }
+        return lambdaQuery()
+                .in(ActivityItem::getProductId, productIds)
                 .list();
     }
 

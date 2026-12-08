@@ -5,6 +5,7 @@ import com.my.petverse.common.dto.promotion.ActivityDiscountQueryDTO;
 import com.my.petverse.common.dto.promotion.ActivityOrderUniqueDTO;
 import com.my.petverse.common.entity.promotion.ActivityItem;
 import com.my.petverse.common.result.Result;
+import com.my.petverse.common.vo.promotion.ProductActivityVO;
 import com.my.petverse.promotion.cache.SeckillStockCache;
 import com.my.petverse.promotion.service.ActivityItemService;
 import com.my.petverse.promotion.service.ActivityService;
@@ -44,6 +45,16 @@ public class InternalActivityController {
     @GetMapping("/items")
     public Result<List<ActivityItem>> listActivityItems(@RequestParam("activityId") Long activityId) {
         return Result.success(activityItemService.listByActivityId(activityId));
+    }
+
+    /**
+     * 批量查询商品当前生效的活动（shop-service 商品列表 / 购物车回填活动价时调用）
+     * <p>
+     * 活动库由 promotion-service 独占，商品侧不跨库直连 activity_item，只能走此内部接口
+     */
+    @PostMapping("/products")
+    public Result<List<ProductActivityVO>> listProductActivities(@RequestBody List<Long> productIds) {
+        return Result.success(activityService.queryProductActivities(productIds));
     }
 
     /**

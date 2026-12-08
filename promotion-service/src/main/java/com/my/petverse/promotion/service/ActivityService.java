@@ -10,6 +10,7 @@ import com.my.petverse.common.result.PageResult;
 import com.my.petverse.common.vo.promotion.ActivityVO;
 import com.my.petverse.common.vo.promotion.ProductActivityVO;
 
+import java.util.Collection;
 import java.util.List;
 
 /**
@@ -43,6 +44,16 @@ public interface ActivityService extends IService<Activity> {
 
     /** 查询商品当前生效的活动（商品详情页展示活动价与划线价） */
     ProductActivityVO queryProductActivity(Long productId);
+
+    /**
+     * 批量查询商品当前生效的活动（商品列表 / 购物车批量展示活动价）
+     * <p>
+     * 一次查询多件商品，避免逐个商品调用造成 N+1；无活动或活动不在售的商品不出现在结果中
+     *
+     * @param productIds 商品ID集合
+     * @return 每个商品至多一条生效活动信息
+     */
+    List<ProductActivityVO> queryProductActivities(Collection<Long> productIds);
 
     /** 活动优惠试算（shop-service 下单时调用） */
     ActivityDiscountDTO queryActivityDiscount(ActivityDiscountQueryDTO query);
