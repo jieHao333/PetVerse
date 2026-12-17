@@ -6,6 +6,7 @@
 import asyncio
 import logging
 import math
+import re
 from typing import Any, Dict, List, Set, Tuple, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -18,8 +19,12 @@ from app.schemas import RecommendResult
 
 logger = logging.getLogger(__name__)
 
-# 缓存版本号：调整召回 / 排序逻辑后手动 +1，让旧结构缓存立即失效（v9 起重排失败不再降级）。
-_CACHE_VERSION = "v9"
+# 缓存版本号：调整召回 / 排序逻辑后手动 +1，让旧结构缓存立即失效
+# （v9 起重排失败不再降级；v10 起推荐理由收口到卡片可完整展示的字数）。
+_CACHE_VERSION = "v10"
+
+# 推荐理由字数上限：前端商品卡按两行展示（约 24 个汉字），收口到 20 字保证整句可见、不出现省略号。
+_REASON_MAX_LEN = 20
 
 # 召回规模参数
 
@@ -238,11 +243,31 @@ def _item_reason(cand: Dict[str, Any], own_groups: Set[str], own_words: List[str
     return "在售好物，值得看看" if cand["type"] == "product" else "社区热门动态"
 
 
+def _clip_reason(text: str, limit: int = _REASON_MAX_LEN) -> str:
+    """把推荐理由收口到卡片可完整展示的字数。
+
+    LLM 偶尔不遵守字数提示，这里做最后一道兜底：去掉换行与成对引号，
+    超长时优先在标点处截断，避免把词截成半截；不再依赖前端省略号。
+    """
+    clean = re.sub(r"\s+", "", str(text or "")).strip("“”\"'「」『』")
+    if len(clean) <= limit:
+        return clean.rstrip("，,；;。、：:")
+    head = clean[:limit]
+    cut = max(head.rfind(p) for p in "，,；;。！？!?、：:")
+    if cut >= limit // 2:
+        head = head[:cut]
+    return head.rstrip("，,；;。！？!?、：: ")
+
+
 def _to_item(cand: Dict[str, Any], reason: str, score: float) -> Dict[str, Any]:
     """把内部候选转成对外结构，去掉 `_` 前缀字段并补上 reason / score"""
     # 剔除 `_targeted` / `_desc` / `_score` 等内部字段：它们只服务排序，不属于接口契约。
     item = {k: v for k, v in cand.items() if not k.startswith("_")}
-    item["reason"] = reason
+    clipped = _clip_reason(reason)
+    # 模型偶尔给出空白理由：按类型补一句规则文案，避免卡片出现空白
+    if not clipped:
+        clipped = "在售好物，值得看看" if cand.get("type") == "product" else "社区热门动态"
+    item["reason"] = clipped
     item["score"] = score
     # 附带标题首要物种，供前端曝光/点击埋点回传，沉淀为数据中台的物种亲和度特征
     order = _species_order(cand.get("title") or "")
@@ -425,8 +450,10 @@ async def rerank(state: RecommendState) -> Dict[str, Any]:
     species_hint = (f"用户饲养的物种：{'、'.join(own_words)}。" if own_words else "")
     system_prompt = (
         "你是 PetVerse 宠物社区的推荐助手。请结合用户画像，从候选内容中挑选最相关的"
-        f"至多 {top_n} 条，并为每条写一句不超过 30 字的推荐理由——理由必须落到用户画像里的"
+        f"至多 {top_n} 条，并为每条写一句不超过 {_REASON_MAX_LEN} 字的推荐理由——理由必须落到用户画像里的"
         "具体信息（宠物名字、物种、最近买过什么），不要写成放到谁身上都适用的万能话术。"
+        f"推荐理由必须是一句完整短句，控制在 {_REASON_MAX_LEN} 字以内（建议 10~{_REASON_MAX_LEN} 字），"
+        "不要换行、不要加引号或书名号、不要在句末堆叠语气词，确保在卡片两行内能完整展示。"
         "硬性要求：只推与用户所养物种相关的内容，其他物种的专属内容一律不选（例如只养花枝鼠"
         "的用户，不要出现猫爬架、猫砂、逗猫棒）。候选列表一定非空，items 至少要挑 1 条最相关"
         "的内容，不允许返回空列表；只能使用候选列表中出现过的 id（字符串原样逐字回抄，"

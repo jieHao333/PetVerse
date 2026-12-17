@@ -167,7 +167,7 @@ class RecommendItem(BaseModel):
 
     id: str = Field(description="候选内容 ID：逐字回抄候选列表中的 id 原值，不要改写")
     type: Literal["product", "space"] = Field(description="推荐类型：product 商品 / space 动态")
-    reason: str = Field(description="推荐理由，结合用户画像，不超过 30 字")
+    reason: str = Field(description="推荐理由，结合用户画像，不超过 20 字的一句完整短句，不换行")
     score: float = Field(default=0.5, description="推荐相关度 0-1")
 
     @field_validator("id", mode="before")
